@@ -1,0 +1,1051 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use clap::Parser;
+
+use kotoba::adapters::api_key::resolve_api_key;
+use kotoba::adapters::capture_fixture::{FixtureFrame, FixtureScreenCapture};
+use kotoba::adapters::capture_xcap::XcapScreenCapture;
+#[cfg(target_os = "windows")]
+use kotoba::adapters::change_detector::DxgiChangeDetector;
+use kotoba::adapters::change_detector::{HashChangeConfig, HashChangeDetector};
+use kotoba::adapters::game_context_active_win::ActiveWinProbe;
+use kotoba::adapters::glossary_fs::FsGlossaryStore;
+use kotoba::adapters::hotkey_global::GlobalHotkeyListener;
+use kotoba::adapters::llm;
+use kotoba::adapters::monitor_xcap::XcapMonitorRegistry;
+use kotoba::adapters::overlay_window;
+use kotoba::adapters::overlay_window::BAND_HEIGHT_RATIO;
+use kotoba::adapters::phash_hasher::PHashHasher;
+use kotoba::adapters::secret_keyring::KeyringSecretStore;
+use kotoba::adapters::settings_fs::FsSettingsStore;
+use kotoba::adapters::subtitle::BandRenderer;
+use kotoba::cli::Cli;
+use kotoba::domain::dialogue::DialogueTranslation;
+use kotoba::domain::game_context::GameContext;
+use kotoba::domain::glossary::Glossary;
+use kotoba::domain::hotkey::HotkeyCombo;
+use kotoba::domain::language::LanguageCode;
+use kotoba::domain::monitor::{MonitorInfo, MonitorSelection};
+use kotoba::domain::provider::{ApiKey, BaseUrl, ProviderConfig, ProviderKind, SecretRef};
+use kotoba::domain::screenshot::Screenshot;
+use kotoba::domain::settings::{ModelName, Settings};
+use kotoba::domain::subtitle::Subtitle;
+use kotoba::domain::typewriter::{RevealProgress, TypewriterSpeed};
+use kotoba::domain::usecase::cycle_speed::CycleSpeed;
+use kotoba::domain::usecase::translate_dialogue::{RevealView, TranslateDialogue};
+use kotoba::domain::usecase::watch::{Watch, WatchConfig, WatchOutcome, WatchState};
+use kotoba::ports::change_detector::ChangeDetector;
+use kotoba::ports::dialogue_translator::DialogueTranslator;
+use kotoba::ports::game_context_probe::GameContextProbe;
+use kotoba::ports::glossary_store::GlossaryStore;
+use kotoba::ports::hotkey_listener::{HotkeyEvent, HotkeyListener};
+use kotoba::ports::monitor_registry::MonitorRegistry;
+use kotoba::ports::on_device_ocr::OnDeviceOcr;
+use kotoba::ports::overlay_window::{OverlayHidden, OverlaySession};
+use kotoba::ports::perceptual_hasher::PerceptualHasher;
+use kotoba::ports::screen_capture::ScreenCapture;
+use kotoba::ports::secret_store::SecretStore;
+use kotoba::ports::settings_store::SettingsStore;
+use kotoba::ports::subtitle_renderer::SubtitleRenderer;
+
+const DEFAULT_FONT_MACOS: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let to_stderr = cli.self_test_auto_detect.is_some() || cli.translate_fixture.is_some();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,kotoba=debug"));
+    let fmt = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .compact();
+    if to_stderr {
+        fmt.with_writer(std::io::stderr)
+            .try_init()
+            .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
+    } else {
+        fmt.try_init()
+            .map_err(|e| anyhow::anyhow!("tracing init: {e}"))?;
+    }
+
+    if cli.settings_ui {
+        return launch_settings_ui();
+    }
+
+    if cli.set_api_key {
+        return run_set_api_key(&cli);
+    }
+
+    if let Some(out_path) = cli.self_test_render.clone() {
+        return run_self_test_render(&cli, &out_path);
+    }
+
+    if let Some(fixture_path) = cli.self_test_auto_detect.clone() {
+        return run_self_test_watch(&cli, &fixture_path);
+    }
+
+    if cli.text_mode || cli.translate_once || cli.translate_fixture.is_some() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(run_headless(cli));
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    #[cfg(target_os = "macos")]
+    overlay_window::macos_set_accessory_activation_policy();
+
+    let preview_selection = preview_monitor_selection(&cli);
+
+    overlay_window::launch_blocking_with_monitor(preview_selection, move |initial_overlay| {
+        runtime.block_on(async move {
+            if let Err(e) = run_worker(cli, initial_overlay).await {
+                tracing::error!("worker failed: {e}");
+            }
+        });
+    })?;
+
+    Ok(())
+}
+
+/// Peek at `cli.monitor` before `run_worker` (and the persisted settings) take
+/// over, so the overlay window can be created on the right monitor on first
+/// frame. If parsing fails we fall back to Primary; the worker will surface
+/// any validation error properly when it applies overrides for real.
+fn preview_monitor_selection(cli: &Cli) -> MonitorSelection {
+    match cli.monitor.as_deref() {
+        Some(raw) => parse_monitor_selection(raw).unwrap_or(MonitorSelection::Primary),
+        None => MonitorSelection::Primary,
+    }
+}
+
+#[cfg(feature = "settings-ui")]
+fn launch_settings_ui() -> anyhow::Result<()> {
+    let store = Arc::new(FsSettingsStore::at_project_dirs()?);
+    let path = store.path().to_path_buf();
+    let glossary_store = Arc::new(FsGlossaryStore::at_project_dirs()?);
+    let secret_store = Arc::new(KeyringSecretStore::new());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let exists = runtime.block_on(async { store.load().await.is_ok() });
+    if !exists {
+        let defaults = default_settings()?;
+        runtime.block_on(async { store.save(&defaults).await }).ok();
+    }
+    drop(runtime);
+
+    kotoba::adapters::settings_ui::run_settings_ui(store, glossary_store, secret_store, Some(path))
+        .map_err(|e| anyhow::anyhow!("settings UI: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(feature = "settings-ui"))]
+fn launch_settings_ui() -> anyhow::Result<()> {
+    Err(anyhow::anyhow!(
+        "--settings-ui requires the `settings-ui` build feature; rebuild with `cargo build --features settings-ui`"
+    ))
+}
+
+fn run_set_api_key(cli: &Cli) -> anyhow::Result<()> {
+    let kind = match cli.provider.as_deref() {
+        Some(raw) => parse_provider_kind(raw)?,
+        None => ProviderKind::default(),
+    };
+    eprintln!(
+        "Paste the {} API key and press Enter (input is read from stdin):",
+        kind.label()
+    );
+    let mut raw = String::new();
+    std::io::stdin().read_line(&mut raw)?;
+    let key = ApiKey::new(&raw).map_err(|e| anyhow::anyhow!("invalid key: {e}"))?;
+    let store = KeyringSecretStore::new();
+    store
+        .set(&SecretRef::for_provider(kind), &key)
+        .map_err(|e| anyhow::anyhow!("keychain store failed: {e}"))?;
+    println!(
+        "{} API key stored in the OS keychain (service {}, account {}).",
+        kind.label(),
+        SecretRef::for_provider(kind).service(),
+        SecretRef::for_provider(kind).account()
+    );
+    Ok(())
+}
+
+async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow::Result<()> {
+    let store = Arc::new(FsSettingsStore::at_project_dirs()?);
+    let mut settings = load_settings(&cli, store.as_ref()).await?;
+    store.save(&settings).await.ok();
+
+    let glossary = load_glossary(&settings).await?;
+    let registry: Arc<dyn MonitorRegistry> = Arc::new(XcapMonitorRegistry::new());
+    let monitor = resolve_monitor(registry.as_ref(), &settings)?;
+
+    let translator = build_translator(&settings, Some(Arc::clone(&glossary)))?;
+    let font_path = cli
+        .font
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_FONT_MACOS));
+    let renderer: Arc<dyn SubtitleRenderer> = Arc::new(BandRenderer::load(&font_path)?);
+    let capture: Arc<dyn ScreenCapture> = build_screen_capture(monitor.clone()).await?;
+    let probe: Arc<dyn GameContextProbe> = Arc::new(ActiveWinProbe::new());
+
+    let translate_uc = TranslateDialogue::new(Arc::clone(&translator), Arc::clone(&renderer));
+    let cycle_speed_uc = CycleSpeed::new(Arc::clone(&store) as Arc<dyn SettingsStore>);
+
+    let listener: Box<dyn HotkeyListener> = build_hotkey_listener(
+        settings.translate_hotkey(),
+        settings.toggle_watch_hotkey(),
+        settings.dismiss_hotkey(),
+        settings.cycle_speed_hotkey(),
+    )
+    .await?;
+
+    // Watching starts ON: the primary flow needs no hotkey.
+    let watch_active = Arc::new(AtomicBool::new(settings.watch_on_start()));
+    let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<Screenshot>();
+    {
+        let active = Arc::clone(&watch_active);
+        let capture: Arc<dyn ScreenCapture> = Arc::clone(&capture);
+        let ocr: Arc<dyn OnDeviceOcr> = build_on_device_ocr(settings.source_language())?;
+        let change_detector: Arc<dyn ChangeDetector> =
+            build_change_detector(Arc::clone(&capture), &monitor)?;
+        let interval_ms = settings.watch_interval_ms();
+        let watch_uc = Watch::new(capture, ocr, change_detector, WatchConfig::default());
+        tokio::spawn(async move {
+            let mut state = WatchState::new();
+            let mut tick =
+                tokio::time::interval(std::time::Duration::from_millis(interval_ms.max(50)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if !active.load(Ordering::Relaxed) {
+                    state.reset();
+                    continue;
+                }
+                match watch_uc.tick(&mut state).await {
+                    Ok(WatchOutcome::NewText { text, screenshot }) => {
+                        tracing::info!(
+                            target: "kotoba::worker",
+                            chars = text.chars().count(),
+                            "watch detected new text"
+                        );
+                        if watch_tx.send(screenshot).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WatchOutcome::NoChange) | Ok(WatchOutcome::Unchanged) => {}
+                    Err(e) => {
+                        tracing::warn!(target: "kotoba::worker", error = %e, "watch tick failed");
+                    }
+                }
+            }
+        });
+    }
+
+    let mut session = OverlaySession::new(initial_overlay);
+    let band_w = monitor.width();
+    let band_h = ((monitor.height() as f32) * BAND_HEIGHT_RATIO).max(1.0) as u32;
+    let mut last_subtitle: Option<Subtitle> = None;
+
+    tracing::info!(
+        "kotoba ready. watching={}, translate={}, toggle-watch={}, dismiss={}, cycle-speed={}, lang={}, provider={:?}, model={}",
+        watch_active.load(Ordering::Relaxed),
+        settings.translate_hotkey(),
+        settings.toggle_watch_hotkey(),
+        settings.dismiss_hotkey(),
+        settings.cycle_speed_hotkey(),
+        settings.target_language().as_str(),
+        settings.provider().kind(),
+        settings.provider().model().as_str(),
+    );
+
+    let mut pending: Option<Screenshot> = None;
+    loop {
+        if let Some(screenshot) = pending.take() {
+            let interrupt = run_translation_job(
+                &translate_uc,
+                &screenshot,
+                &settings,
+                probe.as_ref(),
+                band_w,
+                band_h,
+                &mut session,
+                &mut last_subtitle,
+                listener.as_ref(),
+                &mut watch_rx,
+                &watch_active,
+            )
+            .await;
+            match interrupt {
+                JobInterrupt::Finished => {}
+                JobInterrupt::Replace(next) => {
+                    pending = Some(drain_to_latest(&mut watch_rx, next));
+                }
+                JobInterrupt::TranslateNow => match capture.capture_primary().await {
+                    Ok(shot) => pending = Some(shot),
+                    Err(e) => {
+                        tracing::error!(target: "kotoba::worker", error = %e, "capture failed")
+                    }
+                },
+                JobInterrupt::Dismiss => {
+                    if let Err(e) = session.hide().await {
+                        tracing::warn!(target: "kotoba::worker", error = %e, "dismiss error");
+                    }
+                }
+                JobInterrupt::Shutdown => break,
+            }
+            continue;
+        }
+
+        tokio::select! {
+            ev = listener.next() => {
+                let Some(ev) = ev else { break };
+                match ev {
+                    HotkeyEvent::TranslateNow => {
+                        tracing::info!(target: "kotoba::worker", "translate-now pressed");
+                        match capture.capture_primary().await {
+                            Ok(shot) => pending = Some(shot),
+                            Err(e) => tracing::error!(target: "kotoba::worker", error = %e, "capture failed"),
+                        }
+                    }
+                    HotkeyEvent::ToggleWatch => {
+                        toggle_watch(&watch_active, &settings);
+                    }
+                    HotkeyEvent::Dismiss => {
+                        tracing::info!(target: "kotoba::worker", "dismiss pressed");
+                        if let Err(e) = session.hide().await {
+                            tracing::warn!(target: "kotoba::worker", error = %e, "dismiss error");
+                        }
+                    }
+                    HotkeyEvent::CycleRevealSpeed => {
+                        match cycle_speed_uc.run().await {
+                            Ok(new_speed) => {
+                                settings = settings.with_reveal_speed(new_speed);
+                                tracing::info!(target: "kotoba::worker", speed = ?new_speed, "reveal speed cycled");
+                                rerender_full(&renderer, &mut session, &last_subtitle, band_w, band_h, settings.show_original()).await;
+                            }
+                            Err(e) => tracing::error!(target: "kotoba::worker", error = %e, "cycle speed error"),
+                        }
+                    }
+                }
+            }
+            Some(shot) = watch_rx.recv() => {
+                pending = Some(drain_to_latest(&mut watch_rx, shot));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+enum JobInterrupt {
+    Finished,
+    Replace(Screenshot),
+    TranslateNow,
+    Dismiss,
+    Shutdown,
+}
+
+/// Run one translate-and-reveal job while staying responsive: a newer
+/// detection replaces the job mid-reveal (typewriter restarts with the new
+/// line), dismiss aborts it, and the watch toggle flips without stopping it.
+#[allow(clippy::too_many_arguments)]
+async fn run_translation_job(
+    translate_uc: &TranslateDialogue,
+    screenshot: &Screenshot,
+    settings: &Settings,
+    probe: &dyn GameContextProbe,
+    band_w: u32,
+    band_h: u32,
+    session: &mut OverlaySession,
+    last_subtitle: &mut Option<Subtitle>,
+    listener: &dyn HotkeyListener,
+    watch_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Screenshot>,
+    watch_active: &Arc<AtomicBool>,
+) -> JobInterrupt {
+    let game: Option<GameContext> = if settings.game_context_enabled() {
+        probe.current().ok().flatten()
+    } else {
+        None
+    };
+    let view = RevealView {
+        viewport_w: band_w,
+        viewport_h: band_h,
+        speed: settings.reveal_speed(),
+        show_original: settings.show_original(),
+    };
+
+    let job = translate_uc.run(
+        screenshot,
+        settings.target_language(),
+        game.as_ref(),
+        view,
+        session,
+    );
+    tokio::pin!(job);
+
+    loop {
+        tokio::select! {
+            result = &mut job => {
+                match result {
+                    Ok(Some(subtitle)) => {
+                        tracing::info!(
+                            target: "kotoba::worker",
+                            chars = subtitle.dialogue().as_str().chars().count(),
+                            "subtitle revealed"
+                        );
+                        *last_subtitle = Some(subtitle);
+                    }
+                    Ok(None) => {
+                        tracing::info!(target: "kotoba::worker", "no dialogue on screen");
+                    }
+                    Err(e) => {
+                        tracing::error!(target: "kotoba::worker", error = %e, "translation failed");
+                    }
+                }
+                return JobInterrupt::Finished;
+            }
+            Some(next) = watch_rx.recv() => {
+                tracing::info!(target: "kotoba::worker", "newer text detected; replacing current subtitle");
+                return JobInterrupt::Replace(next);
+            }
+            ev = listener.next() => {
+                match ev {
+                    None => return JobInterrupt::Shutdown,
+                    Some(HotkeyEvent::TranslateNow) => return JobInterrupt::TranslateNow,
+                    Some(HotkeyEvent::Dismiss) => return JobInterrupt::Dismiss,
+                    Some(HotkeyEvent::ToggleWatch) => {
+                        toggle_watch(watch_active, settings);
+                    }
+                    Some(HotkeyEvent::CycleRevealSpeed) => {
+                        tracing::info!(
+                            target: "kotoba::worker",
+                            "reveal speed cycle deferred until the current line finishes"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn toggle_watch(watch_active: &Arc<AtomicBool>, settings: &Settings) {
+    let was = watch_active.fetch_xor(true, Ordering::Relaxed);
+    if was {
+        tracing::info!(target: "kotoba::worker", "watching OFF");
+    } else {
+        tracing::info!(
+            target: "kotoba::worker",
+            interval_ms = settings.watch_interval_ms(),
+            "watching ON"
+        );
+    }
+}
+
+fn drain_to_latest(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Screenshot>,
+    newest: Screenshot,
+) -> Screenshot {
+    let mut latest = newest;
+    while let Ok(shot) = rx.try_recv() {
+        latest = shot;
+    }
+    latest
+}
+
+async fn rerender_full(
+    renderer: &Arc<dyn SubtitleRenderer>,
+    session: &mut OverlaySession,
+    last_subtitle: &Option<Subtitle>,
+    band_w: u32,
+    band_h: u32,
+    show_original: bool,
+) {
+    if !session.is_visible() {
+        return;
+    }
+    let Some(subtitle) = last_subtitle else {
+        return;
+    };
+    let full = RevealProgress::new(subtitle.dialogue().as_str().chars().count());
+    match renderer.render(band_w, band_h, subtitle, full, show_original) {
+        Ok(frame) => {
+            if let Err(e) = session.show_or_update(frame).await {
+                tracing::warn!(target: "kotoba::worker", error = %e, "rerender show failed");
+            }
+        }
+        Err(e) => tracing::warn!(target: "kotoba::worker", error = %e, "rerender failed"),
+    }
+}
+
+async fn load_settings(cli: &Cli, store: &FsSettingsStore) -> anyhow::Result<Settings> {
+    match store.load().await {
+        Ok(s) => apply_cli_overrides(s, cli),
+        Err(e) => {
+            tracing::info!("no persisted settings ({e}); using defaults");
+            apply_cli_overrides(default_settings()?, cli)
+        }
+    }
+}
+
+async fn load_glossary(
+    settings: &Settings,
+) -> anyhow::Result<Arc<parking_lot::RwLock<Glossary>>> {
+    let glossary_store: Arc<dyn GlossaryStore> = match settings.glossary_path() {
+        Some(p) => Arc::new(FsGlossaryStore::at_path(p.to_path_buf())),
+        None => Arc::new(FsGlossaryStore::at_project_dirs()?),
+    };
+    let initial = if settings.glossary_enabled() {
+        match glossary_store.load().await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(
+                    target: "kotoba::worker",
+                    error = %e,
+                    "glossary load failed; starting with empty glossary"
+                );
+                Glossary::default()
+            }
+        }
+    } else {
+        Glossary::default()
+    };
+    Ok(Arc::new(parking_lot::RwLock::new(initial)))
+}
+
+fn resolve_monitor(
+    registry: &dyn MonitorRegistry,
+    settings: &Settings,
+) -> anyhow::Result<MonitorInfo> {
+    match registry.resolve(settings.monitor()) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            tracing::warn!(
+                target: "kotoba::worker",
+                error = %e,
+                selection = ?settings.monitor(),
+                "monitor selection not resolvable; falling back to Primary"
+            );
+            registry
+                .resolve(&MonitorSelection::Primary)
+                .map_err(|e| anyhow::anyhow!("primary monitor resolution failed: {e}"))
+        }
+    }
+}
+
+fn build_translator(
+    settings: &Settings,
+    glossary: Option<Arc<parking_lot::RwLock<Glossary>>>,
+) -> anyhow::Result<Arc<dyn DialogueTranslator>> {
+    let kind = settings.provider().kind();
+    let env_value = std::env::var(kind.env_var()).ok();
+    let secret_store = KeyringSecretStore::new();
+    let (api_key, source) = resolve_api_key(kind, env_value, &secret_store)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!(
+        target: "kotoba::worker",
+        provider = kind.label(),
+        source = %source.describe(kind),
+        "API key resolved"
+    );
+    let glossary = if settings.glossary_enabled() {
+        glossary
+    } else {
+        None
+    };
+    let translator = llm::build(settings.provider(), api_key, glossary)?;
+    Ok(translator)
+}
+
+fn apply_cli_overrides(settings: Settings, cli: &Cli) -> anyhow::Result<Settings> {
+    let mut s = settings;
+    if let Some(raw) = cli.provider.as_deref() {
+        let kind = parse_provider_kind(raw)?;
+        if s.provider().kind() != kind {
+            s = s.with_provider(ProviderConfig::default_for(kind));
+        }
+    }
+    if let Some(raw) = cli.base_url.as_deref() {
+        let provider = s.provider().clone().with_base_url(BaseUrl::new(raw)?);
+        s = s.with_provider(provider);
+    }
+    if let Some(raw) = cli.model.as_deref() {
+        let provider = s.provider().clone().with_model(ModelName::new(raw)?);
+        s = s.with_provider(provider);
+    }
+    if let Some(lang) = cli.language.as_deref() {
+        s = s.with_target_language(LanguageCode::new(lang)?);
+    }
+    if let Some(lang) = cli.source_language.as_deref() {
+        s = s.with_source_language(LanguageCode::new(lang)?);
+    }
+    if let Some(raw) = cli.reveal_speed.as_deref() {
+        s = s.with_reveal_speed(parse_reveal_speed(raw)?);
+    }
+    if let Some(show) = cli.show_original {
+        s = s.with_show_original(show);
+    }
+    if let Some(watch) = cli.watch_on_start {
+        s = s.with_watch_on_start(watch);
+    }
+    if let Some(ms) = cli.watch_interval_ms {
+        s = s.with_watch_interval_ms(ms);
+    }
+    if let Some(enabled) = cli.game_context {
+        s = s.with_game_context_enabled(enabled);
+    }
+    if let Some(t) = cli.translate_hotkey.as_deref() {
+        s = s.with_translate_hotkey(HotkeyCombo::parse(t)?);
+    }
+    if let Some(w) = cli.toggle_watch_hotkey.as_deref() {
+        s = s.with_toggle_watch_hotkey(HotkeyCombo::parse(w)?);
+    }
+    if let Some(d) = cli.dismiss_hotkey.as_deref() {
+        s = s.with_dismiss_hotkey(HotkeyCombo::parse(d)?);
+    }
+    if let Some(c) = cli.cycle_speed_hotkey.as_deref() {
+        s = s.with_cycle_speed_hotkey(HotkeyCombo::parse(c)?);
+    }
+    if let Some(enabled) = cli.glossary_enabled {
+        s = s.with_glossary_enabled(enabled);
+    }
+    if let Some(path) = cli.glossary_path.clone() {
+        s = s.with_glossary_path(Some(path));
+    }
+    if let Some(raw) = cli.monitor.as_deref() {
+        s = s.with_monitor(parse_monitor_selection(raw)?);
+    }
+    Ok(s)
+}
+
+fn parse_provider_kind(raw: &str) -> anyhow::Result<ProviderKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => Ok(ProviderKind::OpenAi),
+        "openrouter" => Ok(ProviderKind::OpenRouter),
+        other => Err(anyhow::anyhow!(
+            "invalid --provider {other:?}: expected openai or openrouter"
+        )),
+    }
+}
+
+fn parse_reveal_speed(raw: &str) -> anyhow::Result<TypewriterSpeed> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "slow" => Ok(TypewriterSpeed::Slow),
+        "normal" => Ok(TypewriterSpeed::Normal),
+        "fast" => Ok(TypewriterSpeed::Fast),
+        "immediate" => Ok(TypewriterSpeed::Immediate),
+        other => Err(anyhow::anyhow!(
+            "invalid --reveal-speed {other:?}: expected slow, normal, fast, or immediate"
+        )),
+    }
+}
+
+fn parse_monitor_selection(raw: &str) -> anyhow::Result<MonitorSelection> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("primary") {
+        return Ok(MonitorSelection::Primary);
+    }
+    if let Ok(idx) = trimmed.parse::<u32>() {
+        return Ok(MonitorSelection::ByIndex(idx));
+    }
+    MonitorSelection::by_name(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid --monitor {raw:?}: {e}"))
+}
+
+fn build_on_device_ocr(source: &LanguageCode) -> anyhow::Result<Arc<dyn OnDeviceOcr>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(kotoba::adapters::ocr::AppleVisionOcr::new(source)))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Arc::new(kotoba::adapters::ocr::WinRtOcr::new(source)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let paddle = kotoba::adapters::ocr::PaddleOnnxOcr::new(source, None)
+            .map_err(|e| anyhow::anyhow!("paddle init: {e}"))?;
+        Ok(Arc::new(paddle))
+    }
+}
+
+fn build_change_detector(
+    capture: Arc<dyn ScreenCapture>,
+    monitor: &MonitorInfo,
+) -> anyhow::Result<Arc<dyn ChangeDetector>> {
+    #[cfg(target_os = "windows")]
+    {
+        let monitor_index = monitor.id();
+        match DxgiChangeDetector::new(monitor_index) {
+            Ok(d) => Ok(Arc::new(d)),
+            Err(e) => {
+                tracing::warn!(
+                    target: "kotoba::worker",
+                    error = %e,
+                    requested_index = monitor_index,
+                    "DXGI duplication unavailable; falling back to hash-based change detector"
+                );
+                let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+                Ok(Arc::new(HashChangeDetector::new(
+                    capture,
+                    hasher,
+                    HashChangeConfig::lunatranslator_defaults(),
+                )))
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = monitor;
+        let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+        Ok(Arc::new(HashChangeDetector::new(
+            capture,
+            hasher,
+            HashChangeConfig::lunatranslator_defaults(),
+        )))
+    }
+}
+
+async fn build_hotkey_listener(
+    translate: &HotkeyCombo,
+    toggle_watch: &HotkeyCombo,
+    dismiss: &HotkeyCombo,
+    cycle_speed: &HotkeyCombo,
+) -> anyhow::Result<Box<dyn HotkeyListener>> {
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    {
+        use kotoba::adapters::linux_session::{LinuxSessionKind, detect_session_kind};
+        match detect_session_kind() {
+            LinuxSessionKind::Wayland => {
+                tracing::info!(target: "kotoba::main", "linux wayland session detected; using portal hotkeys");
+                let l = kotoba::adapters::hotkey_wayland::WaylandHotkeyListener::new(
+                    translate,
+                    toggle_watch,
+                    dismiss,
+                    cycle_speed,
+                )
+                .await?;
+                return Ok(Box::new(l));
+            }
+            LinuxSessionKind::X11 | LinuxSessionKind::Unknown => {
+                tracing::info!(
+                    target: "kotoba::main",
+                    "linux non-wayland session; using global-hotkey adapter"
+                );
+            }
+        }
+    }
+    let l = GlobalHotkeyListener::new(translate, toggle_watch, dismiss, cycle_speed)?;
+    Ok(Box::new(l))
+}
+
+async fn build_screen_capture(monitor: MonitorInfo) -> anyhow::Result<Arc<dyn ScreenCapture>> {
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    {
+        use kotoba::adapters::linux_session::{LinuxSessionKind, detect_session_kind};
+        match detect_session_kind() {
+            LinuxSessionKind::Wayland => {
+                tracing::info!(
+                    target: "kotoba::main",
+                    monitor_name = monitor.name().as_str(),
+                    "linux wayland session detected; using portal screencast"
+                );
+                let store =
+                    kotoba::adapters::capture_wayland::RestoreTokenStore::at_project_dirs()?;
+                let c = kotoba::adapters::capture_wayland::WaylandScreenCapture::new(store).await?;
+                return Ok(Arc::new(c));
+            }
+            LinuxSessionKind::X11 | LinuxSessionKind::Unknown => {
+                tracing::info!(
+                    target: "kotoba::main",
+                    "linux non-wayland session; using xcap adapter"
+                );
+            }
+        }
+    }
+    Ok(Arc::new(XcapScreenCapture::new(monitor)))
+}
+
+const SELF_TEST_TICKS: usize = 3;
+
+fn run_self_test_watch(cli: &Cli, fixture_path: &std::path::Path) -> anyhow::Result<()> {
+    let fixture = FixtureFrame::from_path(fixture_path)
+        .map_err(|e| anyhow::anyhow!("load fixture {}: {e}", fixture_path.display()))?;
+    let blank = build_blank_baseline(fixture.width(), fixture.height())?;
+
+    let frames = vec![blank.clone(), blank, fixture];
+    let capture: Arc<dyn ScreenCapture> = Arc::new(
+        FixtureScreenCapture::new(frames).map_err(|e| anyhow::anyhow!("fixture capture: {e}"))?,
+    );
+
+    let source_lang = match cli.source_language.as_deref() {
+        Some(raw) => LanguageCode::new(raw)?,
+        None => LanguageCode::japanese(),
+    };
+
+    let ocr = build_on_device_ocr(&source_lang)?;
+    let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+    let change_detector: Arc<dyn ChangeDetector> = Arc::new(HashChangeDetector::new(
+        Arc::clone(&capture),
+        hasher,
+        HashChangeConfig::lunatranslator_defaults(),
+    ));
+    let watch_uc = Watch::new(capture, ocr, change_detector, WatchConfig::default());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let saw_new_text = runtime.block_on(async move {
+        let mut state = WatchState::new();
+        let mut saw_new_text = false;
+        for tick in 1..=SELF_TEST_TICKS {
+            let outcome = watch_uc.tick(&mut state).await;
+            let payload = serialize_watch_outcome(tick, outcome.as_ref());
+            println!("{payload}");
+            if let Ok(WatchOutcome::NewText { .. }) = &outcome {
+                saw_new_text = true;
+            }
+            if let Err(e) = &outcome {
+                tracing::warn!(target: "kotoba::self_test", error = %e, "watch tick errored");
+            }
+        }
+        saw_new_text
+    });
+
+    if saw_new_text {
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+fn serialize_watch_outcome(
+    tick: usize,
+    outcome: Result<&WatchOutcome, &kotoba::domain::usecase::watch::WatchError>,
+) -> String {
+    let value = match outcome {
+        Ok(WatchOutcome::NoChange) => serde_json::json!({
+            "tick": tick,
+            "outcome": "NoChange",
+        }),
+        Ok(WatchOutcome::Unchanged) => serde_json::json!({
+            "tick": tick,
+            "outcome": "Unchanged",
+        }),
+        Ok(WatchOutcome::NewText { text, screenshot: _ }) => serde_json::json!({
+            "tick": tick,
+            "outcome": "NewText",
+            "text": text,
+        }),
+        Err(e) => serde_json::json!({
+            "tick": tick,
+            "outcome": "Error",
+            "error": format!("{e}"),
+        }),
+    };
+    value.to_string()
+}
+
+fn build_blank_baseline(width: u32, height: u32) -> anyhow::Result<FixtureFrame> {
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(width, height, Rgb([0, 0, 0]));
+    let mut bytes: Vec<u8> = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+        .map_err(|e| anyhow::anyhow!("encode blank baseline: {e}"))?;
+    FixtureFrame::new(bytes).map_err(|e| anyhow::anyhow!("build blank baseline: {e}"))
+}
+
+fn run_self_test_render(cli: &Cli, out_path: &std::path::Path) -> anyhow::Result<()> {
+    use kotoba::domain::subtitle::{DialogueText, OriginalText, SpeakerName};
+
+    let font_path = cli
+        .font
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_FONT_MACOS));
+    let renderer = BandRenderer::load(&font_path)?;
+
+    let dialogue = DialogueText::new(
+        "You should be aware that being that naive does not pay off in actual battle, Juna.",
+    )
+    .map_err(|e| anyhow::anyhow!("canned dialogue: {e}"))?;
+    let subtitle = Subtitle::builder()
+        .speaker(SpeakerName::new("Claire").map_err(|e| anyhow::anyhow!("canned speaker: {e}"))?)
+        .dialogue(dialogue)
+        .original(
+            OriginalText::new(
+                "そのような甘えが、実戦では通用しないことをユウナさんも重々承知でしょう。",
+            )
+            .map_err(|e| anyhow::anyhow!("canned original: {e}"))?,
+        )
+        .build();
+
+    let full = subtitle.dialogue().as_str().chars().count();
+    let revealed = RevealProgress::new(cli.at_reveal.unwrap_or(full).min(full));
+    let show_original = cli.show_original.unwrap_or(true);
+
+    let frame = renderer.render(1920, 378, &subtitle, revealed, show_original)?;
+    let img = image::RgbaImage::from_raw(frame.width(), frame.height(), frame.rgba().to_vec())
+        .ok_or_else(|| anyhow::anyhow!("frame buffer size mismatch"))?;
+    img.save(out_path)
+        .map_err(|e| anyhow::anyhow!("save {}: {e}", out_path.display()))?;
+    println!("{}", out_path.display());
+    Ok(())
+}
+
+async fn run_headless(cli: Cli) -> anyhow::Result<()> {
+    let store = Arc::new(FsSettingsStore::at_project_dirs()?);
+    let settings = load_settings(&cli, store.as_ref()).await?;
+    let glossary = load_glossary(&settings).await?;
+    let translator = build_translator(&settings, Some(glossary))?;
+
+    let game: Option<GameContext> = if settings.game_context_enabled() {
+        ActiveWinProbe::new().current().ok().flatten()
+    } else {
+        None
+    };
+
+    if let Some(fixture_path) = cli.translate_fixture.clone() {
+        let fixture = FixtureFrame::from_path(&fixture_path)
+            .map_err(|e| anyhow::anyhow!("load fixture {}: {e}", fixture_path.display()))?;
+        let capture =
+            FixtureScreenCapture::new(vec![fixture]).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let shot = capture
+            .capture_primary()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return translate_and_print(translator.as_ref(), &shot, &settings, game.as_ref()).await;
+    }
+
+    let registry: Arc<dyn MonitorRegistry> = Arc::new(XcapMonitorRegistry::new());
+    let monitor = resolve_monitor(registry.as_ref(), &settings)?;
+    let capture = build_screen_capture(monitor).await?;
+
+    if cli.translate_once {
+        let shot = capture
+            .capture_primary()
+            .await
+            .map_err(|e| anyhow::anyhow!("capture: {e}"))?;
+        return translate_and_print(translator.as_ref(), &shot, &settings, game.as_ref()).await;
+    }
+
+    run_text_mode_interactive(translator.as_ref(), capture.as_ref(), &settings).await
+}
+
+async fn translate_and_print(
+    translator: &dyn DialogueTranslator,
+    shot: &Screenshot,
+    settings: &Settings,
+    game: Option<&GameContext>,
+) -> anyhow::Result<()> {
+    match translator
+        .translate(shot.png_bytes(), settings.target_language(), game)
+        .await
+    {
+        Ok(t) => {
+            println!("{}", dialogue_to_json(&t));
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!(target: "kotoba::headless", error = %e, "translation failed");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_text_mode_interactive(
+    translator: &dyn DialogueTranslator,
+    capture: &dyn ScreenCapture,
+    settings: &Settings,
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    println!(
+        "kotoba text mode · target {} · press Enter to translate the current screen, type q + Enter to quit",
+        settings.target_language().as_str()
+    );
+    let mut reader = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let line = match reader.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::error!(target: "kotoba::text_mode", error = %e, "stdin read failed");
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
+            break;
+        }
+        let shot = match capture.capture_primary().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(target: "kotoba::text_mode", error = %e, "capture failed");
+                continue;
+            }
+        };
+        match translator
+            .translate(shot.png_bytes(), settings.target_language(), None)
+            .await
+        {
+            Ok(t) => print_dialogue_lines(&t),
+            Err(e) => {
+                tracing::error!(target: "kotoba::text_mode", error = %e, "translation failed")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_dialogue_lines(t: &DialogueTranslation) {
+    match t.subtitle() {
+        None => println!("(no dialogue on screen)"),
+        Some(subtitle) => {
+            if let Some(speaker) = subtitle.speaker() {
+                println!("speaker : {}", speaker.as_str());
+            }
+            if let Some(original) = subtitle.original() {
+                println!("original: {}", original.as_str());
+            }
+            println!("dialogue: {}", subtitle.dialogue().as_str());
+        }
+    }
+}
+
+fn dialogue_to_json(t: &DialogueTranslation) -> String {
+    let value = match t.subtitle() {
+        None => serde_json::json!({
+            "has_dialogue": false,
+            "detected_source_lang": t.detected_source_lang().map(LanguageCode::as_str),
+        }),
+        Some(subtitle) => serde_json::json!({
+            "has_dialogue": true,
+            "detected_source_lang": t.detected_source_lang().map(LanguageCode::as_str),
+            "speaker": subtitle.speaker().map(|s| s.as_str()),
+            "original": subtitle.original().map(|o| o.as_str()),
+            "dialogue": subtitle.dialogue().as_str(),
+        }),
+    };
+    value.to_string()
+}
+
+fn default_settings() -> anyhow::Result<Settings> {
+    let mac = cfg!(target_os = "macos");
+    let modifier = if mac { "Cmd" } else { "Ctrl" };
+    Ok(Settings::builder()
+        .translate_hotkey(HotkeyCombo::parse(&format!("{modifier}+Shift+T"))?)
+        .toggle_watch_hotkey(HotkeyCombo::parse(&format!("{modifier}+Shift+W"))?)
+        .dismiss_hotkey(HotkeyCombo::parse(&format!("{modifier}+Shift+D"))?)
+        .cycle_speed_hotkey(HotkeyCombo::parse(&format!("{modifier}+Shift+S"))?)
+        .target_language(LanguageCode::english())
+        .provider(ProviderConfig::default_for(ProviderKind::OpenAi))
+        .build())
+}

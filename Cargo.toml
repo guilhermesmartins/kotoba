@@ -1,0 +1,137 @@
+[package]
+name = "kotoba"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2.32"
+active-win-pos-rs = "0.9"
+anyhow = "1.0.102"
+async-trait = "0.1.89"
+base64 = "0.22.1"
+bon = "3"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+clap = { version = "4.6.1", features = ["derive", "env"] }
+directories = "6.0.0"
+eframe = { version = "0.34", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
+egui = { version = "0.34", optional = true }
+futures = "0.3.32"
+global-hotkey = "0.8.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+image_hasher = "3.1.1"
+imageproc = "0.27.0"
+ndarray = { version = "0.17.2", optional = true }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["ndarray", "download-binaries", "std", "tls-rustls"], optional = true }
+parking_lot = "0.12.5"
+pollster = "0.4.0"
+raw-window-handle = "0.6.2"
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+strsim = "0.11.1"
+thiserror = "2.0.18"
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "signal", "fs", "io-std", "io-util", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wgpu = "29.0.3"
+winit = "0.30.13"
+xcap = "0.9.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", features = ["NSWindow", "NSView"] }
+objc2-foundation = "0.3.2"
+objc2-vision = "0.3.2"
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["ndarray", "download-binaries", "std", "tls-rustls", "coreml"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows = { version = "0.62.2", features = [
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts", "screencast"], optional = true }
+keyring = { version = "3", features = ["sync-secret-service"] }
+# pipewire 0.9 matches xcap's transitive pin and ashpd 0.13's optional `pipewire` feature.
+# We do not enable ashpd's `pipewire` feature — we drive the pipewire mainloop ourselves
+# from the OwnedFd that `Screencast::open_pipe_wire_remote` already returns. System lib
+# requirement: `libpipewire-0.3-dev` on Debian-likes.
+pipewire = { version = "0.9", optional = true }
+libspa = { version = "0.9", optional = true }
+
+[dev-dependencies]
+cucumber = "0.23.0"
+futures = "0.3.32"
+image-compare = "0.5.0"
+tempfile = "3.27.0"
+
+[[test]]
+name = "cucumber"
+harness = false
+
+[features]
+default = []
+paddle-fallback = ["dep:ort", "dep:ndarray"]
+settings-ui = ["dep:eframe", "dep:egui"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:libspa"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[package.metadata.packager]
+product-name = "kotoba"
+identifier = "dev.user.kotoba"
+category = "Utility"
+description = "Always-on AI screen-translation subtitle overlay"
+copyright = "Copyright (c) 2026 kotoba contributors"
+license-file = "LICENSE"
+out-dir = "dist"
+before-packaging-command = "cargo build --release"
+icons = [
+    "assets/icon-32.png",
+    "assets/icon-64.png",
+    "assets/icon-128.png",
+    "assets/icon-256.png",
+    "assets/icon-512.png",
+    "assets/icon-1024.png",
+    "assets/icon.icns",
+    "assets/icon.ico",
+]
+formats = ["app", "nsis", "appimage"]
+binaries = [
+    { path = "kotoba", main = true },
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "13.0"
+info-plist-path = "macos/Info.plist"
+entitlements = "macos/entitlements.plist"
+background-app = true
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+
+[package.metadata.packager.appimage]

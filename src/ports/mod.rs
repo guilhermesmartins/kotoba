@@ -1,0 +1,13 @@
+pub mod change_detector;
+pub mod dialogue_translator;
+pub mod game_context_probe;
+pub mod glossary_store;
+pub mod hotkey_listener;
+pub mod monitor_registry;
+pub mod on_device_ocr;
+pub mod overlay_window;
+pub mod perceptual_hasher;
+pub mod screen_capture;
+pub mod secret_store;
+pub mod settings_store;
+pub mod subtitle_renderer;

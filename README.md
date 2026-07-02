@@ -1,0 +1,132 @@
+# kotoba — 言葉
+
+An always-on AI screen-translation subtitle overlay for games, anime, and
+movies. kotoba watches your screen, automatically detects when new dialogue
+appears, translates it with an AI vision model, and shows it as a movie-style
+subtitle at the bottom of the screen — white outlined text over a black
+gradient band, speaker name above, original line below, revealed
+character-by-character like the game's own text crawl. The display replicates
+the UX of the [hajimari-no-overlay](https://github.com/aymeric-giraudet/hajimari-no-overlay)
+/ kuro-no-overlay fan-translation teleprompters, with the manual advancing
+replaced by automatic on-device text detection.
+
+## How it works
+
+```
+watch (every 500 ms, ON at launch)
+  └─ perceptual-hash change detection        cheap, local
+       └─ on-device OCR gate                 Apple Vision / Windows OCR / PaddleOCR
+            └─ text really changed?          edit-distance dedup
+                 └─ AI vision translation    OpenAI / OpenRouter, streaming
+                      └─ subtitle band       typewriter reveal, click-through overlay
+```
+
+The expensive AI call only happens when new text genuinely appeared. The
+streaming response feeds the typewriter, so the line starts revealing while
+the model is still writing.
+
+## Requirements
+
+- **Games must run in borderless-windowed mode** (a.k.a. windowed fullscreen).
+  Exclusive fullscreen bypasses the OS compositor on every platform — no
+  overlay of any kind can draw over it, and capture misbehaves too. Borderless
+  looks identical and costs nearly nothing on modern systems.
+- **macOS**: grant Screen Recording permission (System Settings → Privacy &
+  Security). The same permission also lets kotoba read the focused window's
+  title for game-context-aware translation.
+- **Windows**: nothing special; the Japanese language pack improves the
+  Windows-OCR detection gate.
+- **Linux**: X11 works fully. Wayland is best-effort: capture goes through the
+  xdg-desktop-portal (one consent dialog), hotkeys need a GlobalShortcuts
+  portal (GNOME 45+/KDE 6), game-context detection is unavailable, and band
+  positioning depends on the compositor.
+- A **TTF font** with target+source language coverage. On macOS the bundled
+  default is Arial Unicode; elsewhere pass `--font /path/to/font.ttf`.
+
+## Setup
+
+1. Store your API key in the OS keychain (macOS Keychain / Windows Credential
+   Manager / Linux Secret Service):
+
+   ```sh
+   kotoba --set-api-key            # paste the key when prompted
+   # or open the GUI:
+   kotoba --settings-ui            # needs a build with --features settings-ui
+   ```
+
+   The `OPENAI_API_KEY` / `OPENROUTER_API_KEY` environment variables work as
+   an escape hatch and always win over the keychain. Keys are never written
+   to the settings file.
+
+2. Run `kotoba`. Watching starts immediately; play something with Japanese
+   text and subtitles appear as dialogue shows up.
+
+### Providers
+
+OpenAI is the default (`gpt-4.1`). OpenRouter is built in:
+
+```sh
+kotoba --provider openrouter --model anthropic/claude-sonnet-4-6
+```
+
+Base URLs are configurable (`--base-url`, settings file, or GUI) so local
+proxies and compatible gateways work too. OpenRouter models must support
+image input and strict JSON-schema output.
+
+### Hotkeys (defaults; Cmd on macOS, Ctrl elsewhere)
+
+| Combo | Action |
+| ----- | ------ |
+| Cmd/Ctrl+Shift+T | Translate the screen right now |
+| Cmd/Ctrl+Shift+W | Toggle watching on/off |
+| Cmd/Ctrl+Shift+D | Dismiss the subtitle |
+| Cmd/Ctrl+Shift+S | Cycle reveal speed (Slow → Normal → Fast → Immediate) |
+
+Everything — target language, provider, speed, hotkeys, monitor — is also
+editable in the settings GUI and persists to
+`~/Library/Application Support/dev.user.kotoba/settings.json` (per-OS config
+dir).
+
+## Headless / CI modes
+
+kotoba is fully testable without a display:
+
+```sh
+kotoba --self-test-render /tmp/band.png --at-reveal 12   # render the subtitle band to a PNG
+kotoba --self-test-auto-detect fixture.png                # drive the watch cascade, JSON per tick
+kotoba --translate-fixture fixture.png                    # full LLM path from a PNG, JSON out
+kotoba --translate-once                                   # capture once, translate, JSON out
+kotoba --text-mode                                        # interactive: Enter = translate now
+```
+
+## Building
+
+```sh
+cargo build --release                         # overlay + CLI
+cargo build --release --features settings-ui  # + the settings window
+cargo test                                     # unit + snapshot + acceptance (cucumber)
+```
+
+Feature flags: `settings-ui` (egui window), `wayland` (portal capture +
+hotkeys on Linux), `paddle-fallback` (PaddleOCR ONNX for the detection gate
+where no native OCR exists).
+
+Packaging (macOS `.app`, Windows NSIS installer, Linux AppImage) via
+[cargo-packager](https://github.com/crabnebula-dev/cargo-packager):
+
+```sh
+cargo packager --release
+```
+
+## Architecture
+
+Hexagonal, BDD-first — see `CLAUDE.md` for the five disciplines. The short
+version: `src/domain/` is pure (value objects, typewriter, use cases),
+`src/ports/` defines traits for every effect, `src/adapters/` implements them
+(xcap/portal capture, Apple Vision/WinRT/Paddle OCR, DXGI/perceptual-hash
+change detection, OpenAI-compatible LLM client, winit+wgpu band overlay,
+keyring secrets), and `src/main.rs` wires it all. Acceptance specs live in
+`tests/features/*.feature` and run with `cargo test --test cucumber`.
+
+Capture, OCR, change-detection, LLM-client, and overlay-window code was
+copied from the sibling project `haro` under copy-&-drift.
