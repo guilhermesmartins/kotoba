@@ -23,8 +23,8 @@ impl ProviderKind {
 
     pub fn default_model(self) -> ModelName {
         let raw = match self {
-            Self::OpenAi => "gpt-4.1",
-            Self::OpenRouter => "openai/gpt-4.1",
+            Self::OpenAi => "gpt-4.1-mini",
+            Self::OpenRouter => "openai/gpt-4.1-mini",
         };
         ModelName::from_default(raw)
     }
@@ -182,7 +182,7 @@ mod tests {
     fn openai_defaults() {
         let k = ProviderKind::OpenAi;
         assert_eq!(k.default_base_url().as_str(), "https://api.openai.com/v1");
-        assert_eq!(k.default_model().as_str(), "gpt-4.1");
+        assert_eq!(k.default_model().as_str(), "gpt-4.1-mini");
         assert_eq!(k.env_var(), "OPENAI_API_KEY");
         assert_eq!(k.secret_account(), "openai");
     }
@@ -191,7 +191,7 @@ mod tests {
     fn openrouter_defaults() {
         let k = ProviderKind::OpenRouter;
         assert_eq!(k.default_base_url().as_str(), "https://openrouter.ai/api/v1");
-        assert_eq!(k.default_model().as_str(), "openai/gpt-4.1");
+        assert_eq!(k.default_model().as_str(), "openai/gpt-4.1-mini");
         assert_eq!(k.env_var(), "OPENROUTER_API_KEY");
         assert_eq!(k.secret_account(), "openrouter");
     }
@@ -235,7 +235,7 @@ mod tests {
         let c = ProviderConfig::default_for(ProviderKind::OpenRouter);
         assert_eq!(c.kind(), ProviderKind::OpenRouter);
         assert_eq!(c.base_url().as_str(), "https://openrouter.ai/api/v1");
-        assert_eq!(c.model().as_str(), "openai/gpt-4.1");
+        assert_eq!(c.model().as_str(), "openai/gpt-4.1-mini");
     }
 
     #[test]

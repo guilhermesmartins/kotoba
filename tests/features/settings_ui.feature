@@ -24,7 +24,7 @@ Feature: Settings window drafts
   Scenario: switching the provider resets endpoint defaults
     When the draft provider is switched to OpenRouter
     Then the draft base URL is "https://openrouter.ai/api/v1"
-    And the draft model is "openai/gpt-4.1"
+    And the draft model is "openai/gpt-4.1-mini"
 
   Scenario: the reveal speed choice persists
     When the draft reveal speed is changed to Fast

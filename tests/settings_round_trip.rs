@@ -56,7 +56,7 @@ async fn missing_fields_fall_back_to_defaults() {
     assert_eq!(loaded.target_language().as_str(), "en");
     assert_eq!(loaded.source_language().as_str(), "ja");
     assert_eq!(loaded.provider().kind(), ProviderKind::OpenAi);
-    assert_eq!(loaded.provider().model().as_str(), "gpt-4.1");
+    assert_eq!(loaded.provider().model().as_str(), "gpt-4.1-mini");
     assert_eq!(loaded.reveal_speed(), TypewriterSpeed::Normal);
     assert!(loaded.show_original());
     assert!(loaded.watch_on_start());

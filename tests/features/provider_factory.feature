@@ -7,13 +7,13 @@ Feature: Provider factory
     Given a provider config for OpenAI
     When the translator is built
     Then the translator endpoint is "https://api.openai.com/v1/chat/completions"
-    And the translator model is "gpt-4.1"
+    And the translator model is "gpt-4.1-mini"
 
   Scenario: OpenRouter routes through openrouter.ai
     Given a provider config for OpenRouter
     When the translator is built
     Then the translator endpoint is "https://openrouter.ai/api/v1/chat/completions"
-    And the translator model is "openai/gpt-4.1"
+    And the translator model is "openai/gpt-4.1-mini"
 
   Scenario: a custom base URL is respected
     Given a provider config for OpenAI with base URL "http://localhost:8080/v1"

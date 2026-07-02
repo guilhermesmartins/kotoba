@@ -286,7 +286,7 @@ mod tests {
             .with_provider(ProviderConfig::default_for(ProviderKind::OpenRouter));
         assert_eq!(s.provider().kind(), ProviderKind::OpenAi);
         assert_eq!(s2.provider().kind(), ProviderKind::OpenRouter);
-        assert_eq!(s2.provider().model().as_str(), "openai/gpt-4.1");
+        assert_eq!(s2.provider().model().as_str(), "openai/gpt-4.1-mini");
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(long, env = "KOTOBA_BASE_URL")]
     pub base_url: Option<String>,
 
-    /// Override the model (default per provider: gpt-4.1 / openai/gpt-4.1).
+    /// Override the model (default per provider: gpt-4.1-mini / openai/gpt-4.1-mini).
     #[arg(long, env = "KOTOBA_MODEL")]
     pub model: Option<String>,
 

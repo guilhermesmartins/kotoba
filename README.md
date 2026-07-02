@@ -63,7 +63,7 @@ the model is still writing.
 
 ### Providers
 
-OpenAI is the default (`gpt-4.1`). OpenRouter is built in:
+OpenAI is the default (`gpt-4.1-mini` — fast enough for near-real-time subtitles; streaming hides the rest). OpenRouter is built in:
 
 ```sh
 kotoba --provider openrouter --model anthropic/claude-sonnet-4-6

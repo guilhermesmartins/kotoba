@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(draft.source_language, "ja");
         assert_eq!(draft.provider, ProviderKind::OpenAi);
         assert_eq!(draft.base_url, "https://api.openai.com/v1");
-        assert_eq!(draft.model, "gpt-4.1");
+        assert_eq!(draft.model, "gpt-4.1-mini");
         assert_eq!(draft.reveal_speed, TypewriterSpeed::Fast);
         assert!(draft.show_original);
         assert!(draft.watch_on_start);
@@ -294,7 +294,7 @@ mod tests {
         draft.switch_provider(ProviderKind::OpenRouter);
         assert_eq!(draft.provider, ProviderKind::OpenRouter);
         assert_eq!(draft.base_url, "https://openrouter.ai/api/v1");
-        assert_eq!(draft.model, "openai/gpt-4.1");
+        assert_eq!(draft.model, "openai/gpt-4.1-mini");
     }
 
     #[test]
