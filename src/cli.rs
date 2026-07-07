@@ -54,6 +54,12 @@ pub struct Cli {
     #[arg(long, env = "KOTOBA_WATCH_INTERVAL_MS")]
     pub watch_interval_ms: Option<u64>,
 
+    /// Hide the subtitle automatically when the dialogue leaves the screen
+    /// (default: true). Pass `--auto-hide=false` to keep it until the next
+    /// line or a manual dismiss.
+    #[arg(long, env = "KOTOBA_AUTO_HIDE")]
+    pub auto_hide: Option<bool>,
+
     /// Inject the focused window's title/process into the translation prompt
     /// (default: true). Pass `--game-context=false` to disable.
     #[arg(long, env = "KOTOBA_GAME_CONTEXT")]

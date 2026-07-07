@@ -78,6 +78,7 @@ pub struct KotobaWorld {
     last_resolve: Option<Result<(ApiKey, KeySource), ResolveKeyError>>,
     glossary: Option<Glossary>,
     draft: Option<DraftSettings>,
+    auto_hide: bool,
 }
 
 impl KotobaWorld {
@@ -109,6 +110,7 @@ impl KotobaWorld {
             last_resolve: None,
             glossary: None,
             draft: None,
+            auto_hide: true,
         }
     }
 
@@ -240,6 +242,7 @@ fn persisted_reveal_speed_is(world: &mut KotobaWorld, speed: String) {
 fn a_watch_pipeline(world: &mut KotobaWorld, threshold: usize) {
     world.watch_config = WatchConfig {
         edit_distance_threshold: threshold,
+        ..WatchConfig::default()
     };
     world.watch_state = WatchState::new();
     world.capture.returns_ok(vec![9, 9, 9, 9], 1920, 1080);
@@ -310,6 +313,34 @@ fn watch_outcome_carries_screenshot(world: &mut KotobaWorld) {
         }
         other => panic!("expected NewText with screenshot, got {other:?}"),
     }
+}
+
+#[then("the watch outcome is text vanished")]
+fn watch_outcome_text_vanished(world: &mut KotobaWorld) {
+    assert!(matches!(
+        world.last_watch,
+        Some(Ok(WatchOutcome::TextVanished))
+    ));
+}
+
+#[given("auto-hide is disabled")]
+fn auto_hide_disabled(world: &mut KotobaWorld) {
+    world.auto_hide = false;
+}
+
+// Mirrors the worker's handling of a Vanished watch signal.
+#[when("the vanished signal is handled")]
+async fn vanished_signal_handled(world: &mut KotobaWorld) {
+    if world.auto_hide {
+        world.session.hide().await.expect("hide failed");
+    }
+}
+
+#[then("the overlay was never shown")]
+fn overlay_never_shown(world: &mut KotobaWorld) {
+    let log = world.overlay_log.lock().unwrap();
+    assert!(log.shows.is_empty());
+    assert!(log.updates.is_empty());
 }
 
 #[then("the watch tick fails with a capture error")]
@@ -450,6 +481,7 @@ async fn frame_translated_and_revealed(world: &mut KotobaWorld) {
         viewport_h: TEST_VIEWPORT_H,
         speed: world.reveal_speed.unwrap_or(TypewriterSpeed::Immediate),
         show_original: true,
+        auto_hide: world.auto_hide,
     };
     let result = use_case
         .run(
@@ -576,6 +608,7 @@ async fn frame_translated_with_game_context(world: &mut KotobaWorld) {
         viewport_h: TEST_VIEWPORT_H,
         speed: world.reveal_speed.unwrap_or(TypewriterSpeed::Immediate),
         show_original: true,
+        auto_hide: world.auto_hide,
     };
     let game = world.game_probe.current().ok().flatten();
     let result = use_case

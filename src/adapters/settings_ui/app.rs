@@ -527,6 +527,13 @@ fn section_subtitle(ui: &mut egui::Ui, draft: &mut DraftSettings) {
                 );
             });
             ui.horizontal(|ui| {
+                ui.add_sized([170.0, 0.0], egui::Label::new("Auto-hide"));
+                ui.checkbox(
+                    &mut draft.auto_hide,
+                    "hide the subtitle when the dialogue leaves the screen",
+                );
+            });
+            ui.horizontal(|ui| {
                 ui.add_sized([170.0, 0.0], egui::Label::new("Watch interval (ms)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.watch_interval_ms).desired_width(120.0),
@@ -727,6 +734,7 @@ fn default_draft() -> DraftSettings {
         reveal_speed: TypewriterSpeed::Normal,
         show_original: true,
         watch_on_start: true,
+        auto_hide: true,
         watch_interval_ms: "500".to_owned(),
         game_context_enabled: true,
         monitor: MonitorSelection::Primary,

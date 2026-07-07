@@ -85,6 +85,8 @@ struct SettingsJson {
     show_original: bool,
     #[serde(default = "default_true")]
     watch_on_start: bool,
+    #[serde(default = "default_true")]
+    auto_hide: bool,
     #[serde(default = "default_watch_interval_ms")]
     watch_interval_ms: u64,
     #[serde(default = "default_true")]
@@ -183,6 +185,7 @@ impl SettingsJson {
             reveal_speed: s.reveal_speed(),
             show_original: s.show_original(),
             watch_on_start: s.watch_on_start(),
+            auto_hide: s.auto_hide(),
             watch_interval_ms: s.watch_interval_ms(),
             game_context_enabled: s.game_context_enabled(),
             glossary_enabled: s.glossary_enabled(),
@@ -217,6 +220,7 @@ impl SettingsJson {
             .reveal_speed(self.reveal_speed)
             .show_original(self.show_original)
             .watch_on_start(self.watch_on_start)
+            .auto_hide(self.auto_hide)
             .watch_interval_ms(self.watch_interval_ms)
             .game_context_enabled(self.game_context_enabled)
             .glossary_enabled(self.glossary_enabled)

@@ -25,6 +25,14 @@ The expensive AI call only happens when new text genuinely appeared. The
 streaming response feeds the typewriter, so the line starts revealing while
 the model is still writing.
 
+The subtitle also **hides itself when the dialogue leaves the screen** — end
+of a conversation, combat, racing. Two paths: the OCR gate noticing the text
+vanished (free, debounced over ~1s so a flash between lines doesn't flicker),
+and the model confirming a frame has no dialogue when HUD text keeps the OCR
+busy. When dialogue comes back, watching detects it and the subtitle returns.
+`--auto-hide=false` (or the settings checkbox) keeps subtitles up until the
+next line instead.
+
 ## Requirements
 
 - **Games must run in borderless-windowed mode** (a.k.a. windowed fullscreen).

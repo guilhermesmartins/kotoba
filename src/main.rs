@@ -209,7 +209,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
 
     // Watching starts ON: the primary flow needs no hotkey.
     let watch_active = Arc::new(AtomicBool::new(settings.watch_on_start()));
-    let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<Screenshot>();
+    let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<WatchSignal>();
     {
         let active = Arc::clone(&watch_active);
         let capture: Arc<dyn ScreenCapture> = Arc::clone(&capture);
@@ -236,7 +236,12 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                             chars = text.chars().count(),
                             "watch detected new text"
                         );
-                        if watch_tx.send(screenshot).is_err() {
+                        if watch_tx.send(WatchSignal::NewText(screenshot)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(WatchOutcome::TextVanished) => {
+                        if watch_tx.send(WatchSignal::Vanished).is_err() {
                             break;
                         }
                     }
@@ -286,7 +291,13 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
             match interrupt {
                 JobInterrupt::Finished => {}
                 JobInterrupt::Replace(next) => {
-                    pending = Some(drain_to_latest(&mut watch_rx, next));
+                    let latest = drain_to_latest(&mut watch_rx, WatchSignal::NewText(next));
+                    pending =
+                        handle_watch_signal(latest, &settings, &mut session, &mut last_subtitle)
+                            .await;
+                }
+                JobInterrupt::Hide => {
+                    hide_subtitle(&mut session, &mut last_subtitle).await;
                 }
                 JobInterrupt::TranslateNow => match capture.capture_primary().await {
                     Ok(shot) => pending = Some(shot),
@@ -336,8 +347,9 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                     }
                 }
             }
-            Some(shot) = watch_rx.recv() => {
-                pending = Some(drain_to_latest(&mut watch_rx, shot));
+            Some(signal) = watch_rx.recv() => {
+                let latest = drain_to_latest(&mut watch_rx, signal);
+                pending = handle_watch_signal(latest, &settings, &mut session, &mut last_subtitle).await;
             }
         }
     }
@@ -345,12 +357,45 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     Ok(())
 }
 
+enum WatchSignal {
+    NewText(Screenshot),
+    Vanished,
+}
+
 enum JobInterrupt {
     Finished,
     Replace(Screenshot),
+    Hide,
     TranslateNow,
     Dismiss,
     Shutdown,
+}
+
+/// A `NewText` signal becomes the next translation job; `Vanished` hides the
+/// subtitle (when auto-hide is on) — the dialogue left the screen.
+async fn handle_watch_signal(
+    signal: WatchSignal,
+    settings: &Settings,
+    session: &mut OverlaySession,
+    last_subtitle: &mut Option<Subtitle>,
+) -> Option<Screenshot> {
+    match signal {
+        WatchSignal::NewText(screenshot) => Some(screenshot),
+        WatchSignal::Vanished => {
+            if settings.auto_hide() {
+                tracing::info!(target: "kotoba::worker", "dialogue left the screen; hiding subtitle");
+                hide_subtitle(session, last_subtitle).await;
+            }
+            None
+        }
+    }
+}
+
+async fn hide_subtitle(session: &mut OverlaySession, last_subtitle: &mut Option<Subtitle>) {
+    *last_subtitle = None;
+    if let Err(e) = session.hide().await {
+        tracing::warn!(target: "kotoba::worker", error = %e, "auto-hide failed");
+    }
 }
 
 /// Run one translate-and-reveal job while staying responsive: a newer
@@ -367,7 +412,7 @@ async fn run_translation_job(
     session: &mut OverlaySession,
     last_subtitle: &mut Option<Subtitle>,
     listener: &dyn HotkeyListener,
-    watch_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Screenshot>,
+    watch_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchSignal>,
     watch_active: &Arc<AtomicBool>,
 ) -> JobInterrupt {
     let game: Option<GameContext> = if settings.game_context_enabled() {
@@ -380,6 +425,7 @@ async fn run_translation_job(
         viewport_h: band_h,
         speed: settings.reveal_speed(),
         show_original: settings.show_original(),
+        auto_hide: settings.auto_hide(),
     };
 
     let job = translate_uc.run(
@@ -412,9 +458,19 @@ async fn run_translation_job(
                 }
                 return JobInterrupt::Finished;
             }
-            Some(next) = watch_rx.recv() => {
-                tracing::info!(target: "kotoba::worker", "newer text detected; replacing current subtitle");
-                return JobInterrupt::Replace(next);
+            Some(signal) = watch_rx.recv() => {
+                match signal {
+                    WatchSignal::NewText(next) => {
+                        tracing::info!(target: "kotoba::worker", "newer text detected; replacing current subtitle");
+                        return JobInterrupt::Replace(next);
+                    }
+                    WatchSignal::Vanished => {
+                        if settings.auto_hide() {
+                            tracing::info!(target: "kotoba::worker", "dialogue left the screen mid-reveal; hiding");
+                            return JobInterrupt::Hide;
+                        }
+                    }
+                }
             }
             ev = listener.next() => {
                 match ev {
@@ -450,12 +506,12 @@ fn toggle_watch(watch_active: &Arc<AtomicBool>, settings: &Settings) {
 }
 
 fn drain_to_latest(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Screenshot>,
-    newest: Screenshot,
-) -> Screenshot {
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchSignal>,
+    newest: WatchSignal,
+) -> WatchSignal {
     let mut latest = newest;
-    while let Ok(shot) = rx.try_recv() {
-        latest = shot;
+    while let Ok(signal) = rx.try_recv() {
+        latest = signal;
     }
     latest
 }
@@ -597,6 +653,9 @@ fn apply_cli_overrides(settings: Settings, cli: &Cli) -> anyhow::Result<Settings
     }
     if let Some(ms) = cli.watch_interval_ms {
         s = s.with_watch_interval_ms(ms);
+    }
+    if let Some(auto_hide) = cli.auto_hide {
+        s = s.with_auto_hide(auto_hide);
     }
     if let Some(enabled) = cli.game_context {
         s = s.with_game_context_enabled(enabled);
@@ -844,6 +903,10 @@ fn serialize_watch_outcome(
             "tick": tick,
             "outcome": "NewText",
             "text": text,
+        }),
+        Ok(WatchOutcome::TextVanished) => serde_json::json!({
+            "tick": tick,
+            "outcome": "TextVanished",
         }),
         Err(e) => serde_json::json!({
             "tick": tick,

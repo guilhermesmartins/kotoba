@@ -2,7 +2,7 @@ Feature: Translate dialogue into a subtitle
   A detected frame goes to the AI vision translator, which finds the main
   dialogue line on screen, translates it, and the subtitle is revealed on
   the overlay. Menu screens and HUD-only frames produce no dialogue and
-  leave the overlay exactly as it was.
+  hide any subtitle still on screen.
 
   Background:
     Given a translated dialogue pipeline targeting "en"
@@ -21,10 +21,13 @@ Feature: Translate dialogue into a subtitle
     Then the overlay shows a subtitle
     And the revealed subtitle has no speaker
 
-  Scenario: a menu screen produces no dialogue and leaves the overlay untouched
+  Scenario: a menu screen with no dialogue hides a visible subtitle
+    Given the translator returns dialogue with text "First line." and no speaker
+    When the frame is translated and revealed
+    Then the overlay shows a subtitle
     Given the translator reports no dialogue
     When the frame is translated and revealed
-    Then the overlay was never touched
+    Then the overlay is hidden
 
   Scenario: translator failure keeps the previous subtitle on screen
     Given the translator returns dialogue with text "First line." and no speaker

@@ -26,6 +26,7 @@ fn fixture() -> Settings {
         .reveal_speed(TypewriterSpeed::Fast)
         .show_original(false)
         .watch_on_start(false)
+        .auto_hide(false)
         .watch_interval_ms(750)
         .game_context_enabled(false)
         .monitor(MonitorSelection::ByIndex(1))
@@ -60,6 +61,7 @@ async fn missing_fields_fall_back_to_defaults() {
     assert_eq!(loaded.reveal_speed(), TypewriterSpeed::Normal);
     assert!(loaded.show_original());
     assert!(loaded.watch_on_start());
+    assert!(loaded.auto_hide());
     assert_eq!(loaded.watch_interval_ms(), 500);
     assert!(loaded.game_context_enabled());
     assert_eq!(loaded.monitor(), &MonitorSelection::Primary);

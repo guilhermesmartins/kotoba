@@ -58,6 +58,7 @@ pub struct DraftSettings {
     pub reveal_speed: TypewriterSpeed,
     pub show_original: bool,
     pub watch_on_start: bool,
+    pub auto_hide: bool,
     pub watch_interval_ms: String,
     pub game_context_enabled: bool,
     pub monitor: MonitorSelection,
@@ -78,6 +79,7 @@ impl DraftSettings {
             reveal_speed: s.reveal_speed(),
             show_original: s.show_original(),
             watch_on_start: s.watch_on_start(),
+            auto_hide: s.auto_hide(),
             watch_interval_ms: s.watch_interval_ms().to_string(),
             game_context_enabled: s.game_context_enabled(),
             monitor: s.monitor().clone(),
@@ -134,6 +136,7 @@ impl DraftSettings {
             .reveal_speed(self.reveal_speed)
             .show_original(self.show_original)
             .watch_on_start(self.watch_on_start)
+            .auto_hide(self.auto_hide)
             .watch_interval_ms(interval)
             .game_context_enabled(self.game_context_enabled)
             .monitor(self.monitor.clone())
@@ -276,6 +279,7 @@ mod tests {
         assert_eq!(draft.reveal_speed, TypewriterSpeed::Fast);
         assert!(draft.show_original);
         assert!(draft.watch_on_start);
+        assert!(draft.auto_hide);
         assert_eq!(draft.watch_interval_ms, "750");
         assert!(draft.game_context_enabled);
     }

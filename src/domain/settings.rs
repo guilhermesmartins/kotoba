@@ -44,6 +44,8 @@ pub struct Settings {
     show_original: bool,
     #[builder(default = true)]
     watch_on_start: bool,
+    #[builder(default = true)]
+    auto_hide: bool,
     #[builder(default = 500)]
     watch_interval_ms: u64,
     #[builder(default = true)]
@@ -85,6 +87,9 @@ impl Settings {
     }
     pub fn watch_on_start(&self) -> bool {
         self.watch_on_start
+    }
+    pub fn auto_hide(&self) -> bool {
+        self.auto_hide
     }
     pub fn watch_interval_ms(&self) -> u64 {
         self.watch_interval_ms
@@ -169,6 +174,10 @@ impl Settings {
         }
     }
 
+    pub fn with_auto_hide(self, auto_hide: bool) -> Self {
+        Self { auto_hide, ..self }
+    }
+
     pub fn with_watch_interval_ms(self, watch_interval_ms: u64) -> Self {
         Self {
             watch_interval_ms,
@@ -244,6 +253,7 @@ mod tests {
         assert_eq!(s.reveal_speed(), TypewriterSpeed::Normal);
         assert!(s.show_original());
         assert!(s.watch_on_start());
+        assert!(s.auto_hide());
         assert_eq!(s.watch_interval_ms(), 500);
         assert!(s.game_context_enabled());
         assert!(s.glossary_enabled());
@@ -276,6 +286,14 @@ mod tests {
         let s2 = s.clone().with_watch_on_start(false);
         assert!(s.watch_on_start());
         assert!(!s2.watch_on_start());
+    }
+
+    #[test]
+    fn with_auto_hide_toggles() {
+        let s = fixture();
+        let s2 = s.clone().with_auto_hide(false);
+        assert!(s.auto_hide());
+        assert!(!s2.auto_hide());
     }
 
     #[test]

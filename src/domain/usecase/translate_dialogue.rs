@@ -33,6 +33,9 @@ pub struct RevealView {
     pub viewport_h: u32,
     pub speed: TypewriterSpeed,
     pub show_original: bool,
+    /// Hide a visible subtitle when the model reports no dialogue in the
+    /// frame — the line it was showing has left the screen.
+    pub auto_hide: bool,
 }
 
 const MIN_TICK_MS: u64 = 10;
@@ -115,11 +118,20 @@ impl TranslateDialogue {
             DialogueTranslation::NoDialogue {
                 detected_source_lang,
             } => {
-                tracing::info!(
-                    target: "kotoba::translate",
-                    source = detected_source_lang.as_ref().map(LanguageCode::as_str),
-                    "no dialogue on screen; overlay untouched"
-                );
+                if view.auto_hide && session.is_visible() {
+                    session.hide().await?;
+                    tracing::info!(
+                        target: "kotoba::translate",
+                        source = detected_source_lang.as_ref().map(LanguageCode::as_str),
+                        "no dialogue on screen; subtitle hidden"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "kotoba::translate",
+                        source = detected_source_lang.as_ref().map(LanguageCode::as_str),
+                        "no dialogue on screen; overlay untouched"
+                    );
+                }
                 return Ok(None);
             }
             DialogueTranslation::Dialogue {
