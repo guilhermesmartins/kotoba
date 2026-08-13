@@ -22,9 +22,16 @@ pub struct WatchConfig {
     /// text on screen" — a couple of stray glyphs are OCR noise, not dialogue.
     pub vanish_max_chars: usize,
     /// Consecutive blank observations required before reporting
-    /// `TextVanished`, so a one-tick flash between lines doesn't blank the
-    /// subtitle (~1s of grace at the default 500ms poll).
+    /// `TextVanished`, so a flash between lines doesn't blank the subtitle.
+    /// Derive it with [`WatchConfig::with_hide_delay`] rather than setting a
+    /// raw count, so the grace period stays a wall-clock duration when the
+    /// poll interval changes.
     pub vanish_ticks: usize,
+    /// Consecutive readings of the same text required before it is worth
+    /// spending an API call on. An animated background makes OCR jitter, and
+    /// every jitter used to fire a request that the next one cancelled — paid
+    /// for, never shown. `1` translates on first sight, as before.
+    pub settle_ticks: usize,
 }
 
 impl WatchConfig {
@@ -33,6 +40,39 @@ impl WatchConfig {
             edit_distance_threshold: 5,
             vanish_max_chars: 2,
             vanish_ticks: 2,
+            settle_ticks: 1,
+        }
+    }
+
+    /// How long the text must hold still before it is translated, in time
+    /// rather than polls. Zero keeps the old behaviour: translate the moment
+    /// the text changes.
+    pub fn with_settle_delay(self, settle_delay_ms: u64, poll_interval_ms: u64) -> Self {
+        if settle_delay_ms == 0 {
+            return Self {
+                settle_ticks: 1,
+                ..self
+            };
+        }
+        let interval = poll_interval_ms.max(1);
+        // One reading to see it, then enough more to cover the delay.
+        let ticks = 1 + settle_delay_ms.div_ceil(interval);
+        Self {
+            settle_ticks: usize::try_from(ticks).unwrap_or(usize::MAX),
+            ..self
+        }
+    }
+
+    /// How long the band stays up after the text leaves the screen, expressed
+    /// in time rather than polls. Rounds up so the grace is never shorter
+    /// than asked, and never drops below one tick — a zero-tick debounce
+    /// would blank the band on a single flicker between lines.
+    pub fn with_hide_delay(self, hide_delay_ms: u64, poll_interval_ms: u64) -> Self {
+        let interval = poll_interval_ms.max(1);
+        let ticks = hide_delay_ms.div_ceil(interval).max(1);
+        Self {
+            vanish_ticks: usize::try_from(ticks).unwrap_or(usize::MAX),
+            ..self
         }
     }
 }
@@ -43,15 +83,32 @@ impl Default for WatchConfig {
     }
 }
 
+/// A line waiting out the settle threshold, paired with the exact frame the
+/// OCR gate approved so a later no-change poll — which captures nothing —
+/// can still hand the translator the pixels it vouched for.
+#[derive(Debug)]
+struct SettlingLine {
+    text: String,
+    screenshot: Screenshot,
+}
+
 #[derive(Debug, Default)]
 pub struct WatchState {
     last_ocrd_text: Option<String>,
     /// Consecutive ticks (blank OCR reads or unchanged-after-blank polls)
     /// observing a screen without text.
     consecutive_blank: usize,
+    /// Consecutive readings that agreed with each other — how long the text
+    /// has been holding still.
+    stable_ticks: usize,
+    /// The text we last spent an API call on, so a line that settles is
+    /// translated once rather than on every tick it stays on screen.
+    last_translated_text: Option<String>,
     /// Whether text has been on screen since the last vanish report — one
     /// `TextVanished` per dialogue episode.
     had_text: bool,
+    /// The line awaiting its settle threshold, if any.
+    settling: Option<SettlingLine>,
 }
 
 impl WatchState {
@@ -62,7 +119,10 @@ impl WatchState {
     pub fn reset(&mut self) {
         self.last_ocrd_text = None;
         self.consecutive_blank = 0;
+        self.stable_ticks = 0;
+        self.last_translated_text = None;
         self.had_text = false;
+        self.settling = None;
     }
 }
 
@@ -134,7 +194,7 @@ impl Watch {
                 if state.consecutive_blank > 0 {
                     return Ok(self.observe_blank(state));
                 }
-                return Ok(WatchOutcome::NoChange);
+                return Ok(self.observe_still_screen(state));
             }
             ChangeOutcome::Changed => {}
         }
@@ -144,6 +204,7 @@ impl Watch {
 
         if text.trim().chars().count() <= self.config.vanish_max_chars {
             state.last_ocrd_text = Some(text);
+            state.settling = None;
             let outcome = self.observe_blank(state);
             return Ok(match outcome {
                 WatchOutcome::NoChange => WatchOutcome::Unchanged,
@@ -154,22 +215,78 @@ impl Watch {
         }
 
         state.consecutive_blank = 0;
-        let text_changed = match &state.last_ocrd_text {
-            None => true,
-            Some(prev) => strsim::levenshtein(prev, &text) > self.config.edit_distance_threshold,
+        let agrees_with_last_reading = match &state.last_ocrd_text {
+            None => false,
+            Some(prev) => strsim::levenshtein(prev, &text) <= self.config.edit_distance_threshold,
+        };
+        state.stable_ticks = if agrees_with_last_reading {
+            state.stable_ticks.saturating_add(1)
+        } else {
+            1
         };
         state.had_text = true;
         state.last_ocrd_text = Some(text.clone());
 
-        if text_changed {
-            tracing::info!(
+        // Compared against what was last *translated*, not what was last
+        // read: a line that sits on screen for a minute is one API call.
+        let worth_translating = match &state.last_translated_text {
+            None => true,
+            Some(prev) => strsim::levenshtein(prev, &text) > self.config.edit_distance_threshold,
+        };
+        if !worth_translating {
+            state.settling = None;
+            return Ok(WatchOutcome::Unchanged);
+        }
+        if state.stable_ticks < self.config.settle_ticks {
+            tracing::debug!(
                 target: "kotoba::watch",
-                chars = text.chars().count(),
-                "new text detected"
+                stable = state.stable_ticks,
+                needed = self.config.settle_ticks,
+                "text still settling; not translating yet"
             );
-            Ok(WatchOutcome::NewText { text, screenshot })
-        } else {
-            Ok(WatchOutcome::Unchanged)
+            state.settling = Some(SettlingLine { text, screenshot });
+            return Ok(WatchOutcome::Unchanged);
+        }
+
+        state.settling = None;
+        state.last_translated_text = Some(text.clone());
+        tracing::info!(
+            target: "kotoba::watch",
+            chars = text.chars().count(),
+            "new text detected"
+        );
+        Ok(WatchOutcome::NewText { text, screenshot })
+    }
+
+    /// A poll with no pixel change is the strongest settle evidence there
+    /// is: the line did not merely read the same, it did not move at all.
+    /// Without this, a line that appears and then holds perfectly still
+    /// never earns its second reading — OCR only runs on changed frames —
+    /// and the subtitle never shows.
+    fn observe_still_screen(&self, state: &mut WatchState) -> WatchOutcome {
+        let Some(settling) = state.settling.take() else {
+            return WatchOutcome::NoChange;
+        };
+        state.stable_ticks = state.stable_ticks.saturating_add(1);
+        if state.stable_ticks < self.config.settle_ticks {
+            tracing::debug!(
+                target: "kotoba::watch",
+                stable = state.stable_ticks,
+                needed = self.config.settle_ticks,
+                "text still settling; not translating yet"
+            );
+            state.settling = Some(settling);
+            return WatchOutcome::Unchanged;
+        }
+        state.last_translated_text = Some(settling.text.clone());
+        tracing::info!(
+            target: "kotoba::watch",
+            chars = settling.text.chars().count(),
+            "new text detected"
+        );
+        WatchOutcome::NewText {
+            text: settling.text,
+            screenshot: settling.screenshot,
         }
     }
 
@@ -189,5 +306,80 @@ impl Watch {
             return WatchOutcome::TextVanished;
         }
         WatchOutcome::Unchanged
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_two_second_grace_at_the_default_poll_is_four_ticks() {
+        let c = WatchConfig::default().with_hide_delay(2000, 500);
+        assert_eq!(c.vanish_ticks, 4);
+    }
+
+    #[test]
+    fn the_grace_is_never_shorter_than_asked() {
+        // 2000ms of grace cannot be honoured in 2 polls of 700ms, so round up.
+        let c = WatchConfig::default().with_hide_delay(2000, 700);
+        assert_eq!(c.vanish_ticks, 3);
+        assert!(c.vanish_ticks as u64 * 700 >= 2000);
+    }
+
+    #[test]
+    fn a_slow_poll_still_waits_one_whole_tick() {
+        let c = WatchConfig::default().with_hide_delay(100, 5000);
+        assert_eq!(c.vanish_ticks, 1);
+    }
+
+    #[test]
+    fn a_zero_delay_never_blanks_on_a_single_flicker() {
+        let c = WatchConfig::default().with_hide_delay(0, 500);
+        assert_eq!(c.vanish_ticks, 1);
+    }
+
+    #[test]
+    fn a_zero_interval_cannot_divide_by_zero() {
+        let c = WatchConfig::default().with_hide_delay(2000, 0);
+        assert_eq!(c.vanish_ticks, 2000);
+    }
+
+    #[test]
+    fn a_half_second_settle_at_the_default_poll_needs_two_readings() {
+        let c = WatchConfig::default().with_settle_delay(500, 500);
+        assert_eq!(c.settle_ticks, 2);
+    }
+
+    #[test]
+    fn a_zero_settle_translates_on_first_sight() {
+        let c = WatchConfig::default().with_settle_delay(0, 500);
+        assert_eq!(c.settle_ticks, 1);
+    }
+
+    #[test]
+    fn a_longer_settle_needs_proportionally_more_readings() {
+        assert_eq!(
+            WatchConfig::default().with_settle_delay(1500, 500).settle_ticks,
+            4
+        );
+    }
+
+    #[test]
+    fn settle_and_hide_delays_do_not_clobber_each_other() {
+        let c = WatchConfig::default()
+            .with_hide_delay(2000, 500)
+            .with_settle_delay(500, 500);
+        assert_eq!(c.vanish_ticks, 4);
+        assert_eq!(c.settle_ticks, 2);
+    }
+
+    #[test]
+    fn the_other_thresholds_are_left_alone() {
+        let base = WatchConfig::default();
+        let c = base.with_hide_delay(2000, 500);
+        assert_eq!(c.edit_distance_threshold, base.edit_distance_threshold);
+        assert_eq!(c.vanish_max_chars, base.vanish_max_chars);
     }
 }

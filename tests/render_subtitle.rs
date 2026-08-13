@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use kotoba::adapters::subtitle::BandRenderer;
-use kotoba::domain::subtitle::{DialogueText, OriginalText, SpeakerName, Subtitle};
+use kotoba::domain::language::LanguageCode;
+use kotoba::domain::subtitle::{
+    DialogueText, OriginalText, SpeakerName, Subtitle, TranslatedLine, Translations,
+};
 use kotoba::domain::typewriter::RevealProgress;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
 
@@ -22,12 +25,33 @@ fn load_renderer() -> Option<BandRenderer> {
 
 fn subtitle_full() -> Subtitle {
     Subtitle::builder()
-        .speaker(SpeakerName::new("Claire").unwrap())
-        .dialogue(
-            DialogueText::new("You should be aware that being that naive does not pay off.")
-                .unwrap(),
-        )
+        .translations(Translations::single(
+            TranslatedLine::new(
+                LanguageCode::english(),
+                DialogueText::new("You should be aware that being that naive does not pay off.")
+                    .unwrap(),
+            )
+            .with_speaker(Some(SpeakerName::new("Claire").unwrap())),
+        ))
         .original(OriginalText::new("そのような甘えが、実戦では通用しないことを").unwrap())
+        .build()
+}
+
+/// The same line with the speaker named in two languages — the band should
+/// show "Claire (Клэр)".
+fn subtitle_two_language_speaker() -> Subtitle {
+    let en = TranslatedLine::new(
+        LanguageCode::english(),
+        DialogueText::new("You should be aware.").unwrap(),
+    )
+    .with_speaker(Some(SpeakerName::new("Claire").unwrap()));
+    let ru = TranslatedLine::new(
+        LanguageCode::new("ru").unwrap(),
+        DialogueText::new("Тебе стоит понимать.").unwrap(),
+    )
+    .with_speaker(Some(SpeakerName::new("Клэр").unwrap()));
+    Subtitle::builder()
+        .translations(Translations::new(vec![en, ru]).unwrap())
         .build()
 }
 
@@ -52,6 +76,37 @@ fn text_pixel_count(rgba: &[u8]) -> usize {
     rgba.chunks_exact(4)
         .filter(|px| px[0] > 200 && px[1] > 200 && px[2] > 200 && px[3] > 200)
         .count()
+}
+
+#[test]
+fn the_alternate_speaker_name_is_drawn_beside_the_lead_one() {
+    let Some(renderer) = load_renderer() else {
+        return;
+    };
+    // Same lead name, same lead text — the only difference is the second
+    // language's rendering of the speaker, so any extra ink is that aside.
+    let two = subtitle_two_language_speaker();
+    let one = Subtitle::builder()
+        .translations(Translations::single(
+            TranslatedLine::new(
+                LanguageCode::english(),
+                DialogueText::new("You should be aware.").unwrap(),
+            )
+            .with_speaker(Some(SpeakerName::new("Claire").unwrap())),
+        ))
+        .build();
+
+    let with_alt = renderer
+        .render(VW, VH, &two, full_reveal(&two), false)
+        .unwrap();
+    let without_alt = renderer
+        .render(VW, VH, &one, full_reveal(&one), false)
+        .unwrap();
+
+    assert!(
+        text_pixel_count(with_alt.rgba()) > text_pixel_count(without_alt.rgba()),
+        "the second language's speaker name was never drawn"
+    );
 }
 
 #[test]
@@ -125,7 +180,7 @@ fn speaker_renders_above_the_dialogue_line() {
     };
     let with_speaker = subtitle_full();
     let without_speaker = Subtitle::builder()
-        .dialogue(DialogueText::new(with_speaker.dialogue().as_str()).unwrap())
+        .translations(Translations::single(TranslatedLine::new(LanguageCode::english(), DialogueText::new(with_speaker.dialogue().as_str()).unwrap())))
         .original(OriginalText::new("そのような甘えが、実戦では通用しないことを").unwrap())
         .build();
 
@@ -178,17 +233,15 @@ fn band_grows_with_longer_dialogue_but_never_exceeds_viewport() {
         return;
     };
     let short = Subtitle::builder()
-        .dialogue(DialogueText::new("Hi.").unwrap())
+        .translations(Translations::single(TranslatedLine::new(LanguageCode::english(), DialogueText::new("Hi.").unwrap())))
         .build();
     let long = Subtitle::builder()
-        .dialogue(
-            DialogueText::new(
+        .translations(Translations::single(TranslatedLine::new(LanguageCode::english(), DialogueText::new(
                 "This is a much longer dialogue line that will certainly wrap over \
                  several rendered lines in the subtitle band, growing the darkened \
                  area toward the top of the band window while staying clamped.",
             )
-            .unwrap(),
-        )
+            .unwrap(),)))
         .build();
 
     let band_top_of = |subtitle: &Subtitle| -> u32 {

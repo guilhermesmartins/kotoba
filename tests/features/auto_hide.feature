@@ -23,6 +23,26 @@ Feature: Auto-hide when the dialogue leaves the screen
     When the watcher ticks
     Then the watch outcome is text vanished
 
+  Scenario: the band survives a blank second but goes after two
+    Given the overlay hides 2000 ms after the text goes, polling every 500 ms
+    And the change detector reports a change
+    And the on-device OCR reads "こんにちは、世界"
+    When the watcher ticks
+    Then the watch outcome is new text "こんにちは、世界"
+    Given the change detector reports a change
+    And the on-device OCR reads ""
+    When the watcher ticks
+    Then the watch outcome is unchanged text
+    Given the change detector reports no change
+    When the watcher ticks
+    Then the watch outcome is unchanged text
+    Given the change detector reports no change
+    When the watcher ticks
+    Then the watch outcome is unchanged text
+    Given the change detector reports no change
+    When the watcher ticks
+    Then the watch outcome is text vanished
+
   Scenario: a single blank flash between lines does not report vanished
     Given the change detector reports a change
     And the on-device OCR reads "こんにちは、世界"

@@ -1,4 +1,6 @@
+pub mod card_exporter;
 pub mod change_detector;
+pub mod dialogue_judge;
 pub mod dialogue_translator;
 pub mod game_context_probe;
 pub mod glossary_store;
@@ -10,4 +12,7 @@ pub mod perceptual_hasher;
 pub mod screen_capture;
 pub mod secret_store;
 pub mod settings_store;
+pub mod speech_synthesizer;
 pub mod subtitle_renderer;
+pub mod transcript_store;
+pub mod translation_cache;

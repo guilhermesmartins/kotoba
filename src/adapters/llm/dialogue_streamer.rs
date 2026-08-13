@@ -1,10 +1,15 @@
 use crate::ports::dialogue_translator::PartialDialogue;
 
-/// Incrementally extracts the `speaker`, `original_text`, and `translation`
-/// string values from an accumulating (incomplete) JSON response, so the
-/// typewriter can start revealing while the model is still writing. Key
+/// Incrementally extracts the `speaker`, `original_text`, and primary
+/// translation string values from an accumulating (incomplete) JSON response,
+/// so the typewriter can start revealing while the model is still writing. Key
 /// order in the stream does not matter; escape sequences split across
 /// chunks are held back until complete.
+///
+/// Only the primary language streams: the typewriter reveals one line, and
+/// the first `"text"` key inside `translations` is that line. Secondary
+/// languages land when the completed response parses. Note `"original_text"`
+/// does not collide — the needle includes the opening quote.
 #[derive(Debug, Default)]
 pub struct DialogueStreamer {
     buffer: String,
@@ -23,7 +28,7 @@ impl DialogueStreamer {
         let snapshot = PartialDialogue {
             speaker: extract_string(&self.buffer, "speaker").filter(|s| !s.is_empty()),
             original: extract_string(&self.buffer, "original_text").filter(|s| !s.is_empty()),
-            translation_so_far: extract_string(&self.buffer, "translation").unwrap_or_default(),
+            translation_so_far: extract_string(&self.buffer, "text").unwrap_or_default(),
         };
         if snapshot.translation_so_far.is_empty() {
             return None;
@@ -131,9 +136,9 @@ mod tests {
     #[test]
     fn translation_grows_across_chunks() {
         let (_, emitted) = push_all(&[
-            r#"{"has_dialogue":true,"detected_source_lang":"ja","speaker":"","original_text":"","translation":"Hel"#,
+            r#"{"has_dialogue":true,"detected_source_lang":"ja","speaker":"","original_text":"","translations":[{"lang":"en","text":"Hel"#,
             "lo, wor",
-            r#"ld!"}"#,
+            r#"ld!"}]}"#,
         ]);
         assert_eq!(emitted.len(), 3);
         assert_eq!(emitted[0].translation_so_far, "Hel");
@@ -145,8 +150,8 @@ mod tests {
     fn speaker_and_original_appear_when_streamed() {
         let (_, emitted) = push_all(&[
             r#"{"has_dialogue":true,"detected_source_lang":"ja","speaker":"Cla"#,
-            r#"ire","original_text":"そのような","translation":"You"#,
-            r#" should know."}"#,
+            r#"ire","original_text":"そのような","translations":[{"lang":"en","text":"You"#,
+            r#" should know."}]}"#,
         ]);
         let first = emitted.first().unwrap();
         assert_eq!(first.speaker.as_deref(), Some("Claire"));
@@ -160,7 +165,7 @@ mod tests {
     fn no_emission_before_translation_text() {
         let (_, emitted) = push_all(&[
             r#"{"has_dialogue":true,"detected_source_lang":"ja","speaker":"Claire","#,
-            r#""original_text":"あ","translation":""#,
+            r#""original_text":"あ","translations":[{"lang":"en","text":""#,
         ]);
         assert!(emitted.is_empty());
     }
@@ -168,8 +173,8 @@ mod tests {
     #[test]
     fn escaped_newline_split_across_chunks() {
         let (_, emitted) = push_all(&[
-            r#"{"translation":"line one\"#,
-            r#"nline two"}"#,
+            r#"{"translations":[{"lang":"en","text":"line one\"#,
+            r#"nline two"}]}"#,
         ]);
         assert_eq!(emitted.last().unwrap().translation_so_far, "line one\nline two");
         // The dangling backslash never leaks into an emission.
@@ -178,7 +183,7 @@ mod tests {
 
     #[test]
     fn escaped_quote_inside_translation() {
-        let (_, emitted) = push_all(&[r#"{"translation":"He said \"hi\" today."}"#]);
+        let (_, emitted) = push_all(&[r#"{"translations":[{"lang":"en","text":"He said \"hi\" today."}]}"#]);
         assert_eq!(
             emitted.last().unwrap().translation_so_far,
             r#"He said "hi" today."#
@@ -188,8 +193,8 @@ mod tests {
     #[test]
     fn unicode_escape_split_across_chunks() {
         let (_, emitted) = push_all(&[
-            r#"{"translation":"kana: \u30"#,
-            r#"42"}"#,
+            r#"{"translations":[{"lang":"en","text":"kana: \u30"#,
+            r#"42"}]}"#,
         ]);
         assert_eq!(emitted.last().unwrap().translation_so_far, "kana: あ");
     }
@@ -197,7 +202,7 @@ mod tests {
     #[test]
     fn key_order_does_not_matter() {
         let (_, emitted) = push_all(&[
-            r#"{"translation":"Hi.","speaker":"Rean","original_text":"やあ"}"#,
+            r#"{"translations":[{"lang":"en","text":"Hi."}],"speaker":"Rean","original_text":"やあ"}"#,
         ]);
         let last = emitted.last().unwrap();
         assert_eq!(last.translation_so_far, "Hi.");
@@ -208,7 +213,7 @@ mod tests {
     #[test]
     fn key_lookalike_inside_a_value_is_ignored() {
         let (_, emitted) = push_all(&[
-            r#"{"original_text":"say \"speaker\": now","translation":"ok"}"#,
+            r#"{"original_text":"say \"speaker\": now","translations":[{"lang":"en","text":"ok"}]}"#,
         ]);
         let last = emitted.last().unwrap();
         assert_eq!(last.speaker, None);
@@ -217,14 +222,28 @@ mod tests {
 
     #[test]
     fn empty_speaker_is_none() {
-        let (_, emitted) = push_all(&[r#"{"speaker":"","translation":"Hi."}"#]);
+        let (_, emitted) = push_all(&[r#"{"speaker":"","translations":[{"lang":"en","text":"Hi."}]}"#]);
         assert_eq!(emitted.last().unwrap().speaker, None);
+    }
+
+    #[test]
+    fn only_the_primary_language_streams() {
+        // The second entry arriving must not retarget the typewriter — the
+        // reveal follows the first `text` key and nothing else.
+        let (_, emitted) = push_all(&[
+            r#"{"translations":[{"lang":"en","text":"You should know."},"#,
+            r#"{"lang":"ru","text":"Ты должна знать."}]}"#,
+        ]);
+        assert_eq!(
+            emitted.last().unwrap().translation_so_far,
+            "You should know."
+        );
     }
 
     #[test]
     fn no_duplicate_emissions_for_unchanged_content() {
         let mut streamer = DialogueStreamer::new();
-        assert!(streamer.push(r#"{"translation":"Hi"}"#).is_some());
+        assert!(streamer.push(r#"{"translations":[{"lang":"en","text":"Hi"}]}"#).is_some());
         assert!(streamer.push(",").is_none());
         assert!(streamer.push(r#" "has_dialogue":true}"#).is_none());
     }

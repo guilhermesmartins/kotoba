@@ -71,6 +71,10 @@ struct SettingsJson {
     cycle_speed_hotkey: String,
     #[serde(default = "default_target_language")]
     target_language: String,
+    /// Extra languages stacked under the primary one. Absent in files written
+    /// before multi-language support, which is exactly the old behaviour.
+    #[serde(default)]
+    additional_languages: Vec<String>,
     #[serde(default = "default_source_language")]
     source_language: String,
     #[serde(default)]
@@ -81,7 +85,7 @@ struct SettingsJson {
     model: Option<String>,
     #[serde(default)]
     reveal_speed: TypewriterSpeed,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     show_original: bool,
     #[serde(default = "default_true")]
     watch_on_start: bool,
@@ -89,6 +93,10 @@ struct SettingsJson {
     auto_hide: bool,
     #[serde(default = "default_watch_interval_ms")]
     watch_interval_ms: u64,
+    #[serde(default = "default_hide_delay_ms")]
+    hide_delay_ms: u64,
+    #[serde(default = "default_settle_delay_ms")]
+    settle_delay_ms: u64,
     #[serde(default = "default_true")]
     game_context_enabled: bool,
     #[serde(default = "default_true")]
@@ -166,6 +174,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_hide_delay_ms() -> u64 {
+    2000
+}
+
+fn default_settle_delay_ms() -> u64 {
+    500
+}
+
 fn default_watch_interval_ms() -> u64 {
     500
 }
@@ -178,6 +194,11 @@ impl SettingsJson {
             dismiss_hotkey: s.dismiss_hotkey().to_string(),
             cycle_speed_hotkey: s.cycle_speed_hotkey().to_string(),
             target_language: s.target_language().as_str().to_owned(),
+            additional_languages: s
+                .additional_languages()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect(),
             source_language: s.source_language().as_str().to_owned(),
             provider: s.provider().kind(),
             base_url: Some(s.provider().base_url().as_str().to_owned()),
@@ -187,6 +208,8 @@ impl SettingsJson {
             watch_on_start: s.watch_on_start(),
             auto_hide: s.auto_hide(),
             watch_interval_ms: s.watch_interval_ms(),
+            hide_delay_ms: s.hide_delay_ms(),
+            settle_delay_ms: s.settle_delay_ms(),
             game_context_enabled: s.game_context_enabled(),
             glossary_enabled: s.glossary_enabled(),
             glossary_path: s.glossary_path().map(Path::to_path_buf),
@@ -215,6 +238,12 @@ impl SettingsJson {
             .dismiss_hotkey(HotkeyCombo::parse(&self.dismiss_hotkey)?)
             .cycle_speed_hotkey(HotkeyCombo::parse(&self.cycle_speed_hotkey)?)
             .target_language(LanguageCode::new(&self.target_language)?)
+            .additional_languages(
+                self.additional_languages
+                    .iter()
+                    .map(|l| LanguageCode::new(l))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
             .source_language(LanguageCode::new(&self.source_language)?)
             .provider(provider)
             .reveal_speed(self.reveal_speed)
@@ -222,6 +251,8 @@ impl SettingsJson {
             .watch_on_start(self.watch_on_start)
             .auto_hide(self.auto_hide)
             .watch_interval_ms(self.watch_interval_ms)
+            .hide_delay_ms(self.hide_delay_ms)
+            .settle_delay_ms(self.settle_delay_ms)
             .game_context_enabled(self.game_context_enabled)
             .glossary_enabled(self.glossary_enabled)
             .maybe_glossary_path(self.glossary_path)

@@ -2,6 +2,7 @@
 
 mod fakes;
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,19 +11,28 @@ use cucumber::{World, gherkin::Step, given, then, when};
 use kotoba::adapters::api_key::{KeySource, ResolveKeyError, resolve_api_key};
 use kotoba::adapters::llm::{OpenAiCompatible, build as build_translator, glossary_preamble};
 use kotoba::adapters::settings_ui::draft::{DraftField, DraftSettings};
+use kotoba::adapters::translation_cache_lru::LruTranslationCache;
 use kotoba::domain::dialogue::DialogueTranslation;
 use kotoba::domain::game_context::{GameContext, ProcessName, WindowTitle};
 use kotoba::domain::glossary::{Glossary, GlossaryEntry};
 use kotoba::domain::hotkey::HotkeyCombo;
-use kotoba::domain::language::LanguageCode;
+use kotoba::domain::language::{LanguageCode, TargetLanguages};
 use kotoba::domain::provider::{ApiKey, BaseUrl, ProviderConfig, ProviderKind, SecretRef};
 use kotoba::domain::settings::ModelName;
 use kotoba::domain::screenshot::Screenshot;
 use kotoba::domain::settings::Settings;
-use kotoba::domain::subtitle::{DialogueText, OriginalText, SpeakerName, Subtitle};
+use kotoba::domain::subtitle::{
+    DialogueText, OriginalText, SpeakerName, Subtitle, TranslatedLine, Translations,
+};
 use kotoba::domain::typewriter::{Typewriter, TypewriterSpeed};
+use kotoba::domain::anki::{AnkiCard, CardDirection, DeckName};
+use kotoba::domain::transcript::{LineVerdict, TranscriptEntry};
+use kotoba::domain::usecase::build_anki_cards::build_anki_cards;
 use kotoba::domain::usecase::cycle_speed::{CycleSpeed, CycleSpeedError};
 use kotoba::domain::usecase::dismiss::Dismiss;
+use kotoba::domain::usecase::export_anki::{CardAudio, ExportAnki, ExportAnkiError, ExportReport};
+use kotoba::domain::usecase::record_transcript::RecordTranscript;
+use kotoba::domain::usecase::revise_transcript::ReviseTranscript;
 use kotoba::domain::usecase::translate_dialogue::{
     RevealView, TranslateDialogue, TranslateDialogueError,
 };
@@ -36,15 +46,25 @@ use kotoba::ports::screen_capture::{CaptureError, ScreenCapture};
 use kotoba::ports::secret_store::SecretStore;
 use kotoba::ports::settings_store::SettingsStore;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
+use kotoba::ports::translation_cache::TranslationCache;
+
+use kotoba::ports::card_exporter::CardExporter;
+use kotoba::ports::dialogue_judge::DialogueJudge;
+use kotoba::ports::speech_synthesizer::SpeechSynthesizer;
+use kotoba::ports::transcript_store::TranscriptStore;
 
 use fakes::capture_fake::FakeScreenCapture;
+use fakes::card_exporter_fake::FakeCardExporter;
 use fakes::change_detector_fake::FakeChangeDetector;
 use fakes::game_probe_fake::FakeGameContextProbe;
+use fakes::judge_fake::FakeDialogueJudge;
 use fakes::ocr_fake::FakeOcr;
 use fakes::secret_store_fake::FakeSecretStore;
-use fakes::overlay_fake::{OverlayCallLog, new_handle};
+use fakes::overlay_fake::{OverlayCallLog, OverlayDelays, new_handle};
 use fakes::renderer_fake::FakeSubtitleRenderer;
 use fakes::settings_fake::InMemorySettingsStore;
+use fakes::speech_fake::{FakeSpeechSynthesizer, fake_voice_bytes};
+use fakes::transcript_store_fake::FakeTranscriptStore;
 use fakes::translator_fake::FakeDialogueTranslator;
 
 const TEST_VIEWPORT_W: u32 = 1920;
@@ -61,13 +81,14 @@ pub struct KotobaWorld {
     translator: Arc<FakeDialogueTranslator>,
     renderer: Arc<FakeSubtitleRenderer>,
     overlay_log: Arc<Mutex<OverlayCallLog>>,
+    overlay_delays: Arc<OverlayDelays>,
     session: OverlaySession,
     settings_store: Arc<InMemorySettingsStore>,
     watch_config: WatchConfig,
     watch_state: WatchState,
     watch_switch: Option<WatchSwitch>,
     last_watch: Option<Result<WatchOutcome, WatchError>>,
-    target_lang: LanguageCode,
+    target_langs: TargetLanguages,
     last_translate: Option<Result<Option<Subtitle>, TranslateDialogueError>>,
     last_cycle_speed: Option<Result<TypewriterSpeed, CycleSpeedError>>,
     secret_store: Arc<FakeSecretStore>,
@@ -79,11 +100,24 @@ pub struct KotobaWorld {
     glossary: Option<Glossary>,
     draft: Option<DraftSettings>,
     auto_hide: bool,
+    translation_cache: Arc<LruTranslationCache>,
+    /// What the OCR gate read for the frame being translated — the cache key.
+    ocr_text: Option<String>,
+    transcript_store: Arc<FakeTranscriptStore>,
+    transcript_recorder: Option<RecordTranscript>,
+    transcript_source: Option<LanguageCode>,
+    speech: Arc<FakeSpeechSynthesizer>,
+    card_exporter: Arc<FakeCardExporter>,
+    built_cards: Vec<AnkiCard>,
+    last_export: Option<Result<ExportReport, ExportAnkiError>>,
+    judge: Arc<FakeDialogueJudge>,
+    /// Verdicts aligned with the transcript entries they were judged from.
+    last_revision: Vec<(TranscriptEntry, LineVerdict)>,
 }
 
 impl KotobaWorld {
     fn initial() -> Self {
-        let (hidden, overlay_log) = new_handle();
+        let (hidden, overlay_log, overlay_delays) = new_handle();
         Self {
             typewriter: None,
             reveal_speed: None,
@@ -93,13 +127,14 @@ impl KotobaWorld {
             translator: Arc::new(FakeDialogueTranslator::new()),
             renderer: Arc::new(FakeSubtitleRenderer::new()),
             overlay_log,
+            overlay_delays,
             session: OverlaySession::new(hidden),
             settings_store: Arc::new(InMemorySettingsStore::empty()),
             watch_config: WatchConfig::default(),
             watch_state: WatchState::new(),
             watch_switch: None,
             last_watch: None,
-            target_lang: LanguageCode::english(),
+            target_langs: TargetLanguages::parse("en").expect("default language"),
             last_translate: None,
             last_cycle_speed: None,
             secret_store: Arc::new(FakeSecretStore::new()),
@@ -111,6 +146,19 @@ impl KotobaWorld {
             glossary: None,
             draft: None,
             auto_hide: true,
+            translation_cache: Arc::new(LruTranslationCache::new(
+                NonZeroUsize::new(64).expect("non-zero"),
+            )),
+            ocr_text: None,
+            transcript_store: Arc::new(FakeTranscriptStore::new()),
+            transcript_recorder: None,
+            transcript_source: None,
+            speech: Arc::new(FakeSpeechSynthesizer::new()),
+            card_exporter: Arc::new(FakeCardExporter::new()),
+            built_cards: Vec::new(),
+            last_export: None,
+            judge: Arc::new(FakeDialogueJudge::new()),
+            last_revision: Vec::new(),
         }
     }
 
@@ -246,6 +294,34 @@ fn a_watch_pipeline(world: &mut KotobaWorld, threshold: usize) {
     };
     world.watch_state = WatchState::new();
     world.capture.returns_ok(vec![9, 9, 9, 9], 1920, 1080);
+}
+
+#[given(expr = "the OCR gate read {string} from the frame")]
+fn ocr_gate_read(world: &mut KotobaWorld, text: String) {
+    world.ocr_text = Some(text);
+}
+
+#[then(expr = "the translator was called exactly {int} time")]
+fn translator_call_count_is(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(
+        world.translator.call_count(),
+        expected,
+        "an API call was spent that the cache should have covered"
+    );
+}
+
+#[given(expr = "the text must hold still for {int} ms, polling every {int} ms")]
+fn watch_settle_delay(world: &mut KotobaWorld, settle_ms: u64, interval_ms: u64) {
+    world.watch_config = world
+        .watch_config
+        .with_settle_delay(settle_ms, interval_ms);
+    world.watch_state = WatchState::new();
+}
+
+#[given(expr = "the overlay hides {int} ms after the text goes, polling every {int} ms")]
+fn watch_hide_delay(world: &mut KotobaWorld, hide_delay_ms: u64, interval_ms: u64) {
+    world.watch_config = world.watch_config.with_hide_delay(hide_delay_ms, interval_ms);
+    world.watch_state = WatchState::new();
 }
 
 #[given("the change detector reports a change")]
@@ -392,8 +468,30 @@ fn watching_is_inactive(world: &mut KotobaWorld) {
 // --- Translate dialogue ---
 
 #[given(expr = "a translated dialogue pipeline targeting {string}")]
-fn a_translate_pipeline(world: &mut KotobaWorld, lang: String) {
-    world.target_lang = LanguageCode::new(&lang).expect("valid language");
+fn a_translate_pipeline(world: &mut KotobaWorld, langs: String) {
+    world.target_langs = TargetLanguages::parse(&langs).expect("valid language list");
+}
+
+/// What the band is currently showing, if anything.
+fn displayed(world: &KotobaWorld) -> Option<Subtitle> {
+    match &world.last_translate {
+        Some(Ok(Some(subtitle))) => Some(subtitle.clone()),
+        Some(Ok(None)) | Some(Err(_)) | None => None,
+    }
+}
+
+fn target_lang_vec(world: &KotobaWorld) -> Vec<LanguageCode> {
+    std::iter::once(world.target_langs.primary().clone())
+        .chain(world.target_langs.additional().iter().cloned())
+        .collect()
+}
+
+/// Build a `Translations` for the world's primary language only.
+fn primary_only(world: &KotobaWorld, text: &str) -> Translations {
+    Translations::single(TranslatedLine::new(
+        world.target_langs.primary().clone(),
+        DialogueText::new(text).unwrap(),
+    ))
 }
 
 #[given(expr = "the translator returns dialogue from {string} with text {string} and original {string}")]
@@ -404,8 +502,9 @@ fn translator_returns_full_dialogue(
     original: String,
 ) {
     let subtitle = Subtitle::builder()
-        .speaker(SpeakerName::new(&speaker).unwrap())
-        .dialogue(DialogueText::new(&text).unwrap())
+        .translations(primary_only(world, &text).with_primary_speaker(
+            SpeakerName::new(&speaker).ok(),
+        ))
         .original(OriginalText::new(&original).unwrap())
         .build();
     world.translator.returns(DialogueTranslation::Dialogue {
@@ -417,12 +516,104 @@ fn translator_returns_full_dialogue(
 #[given(expr = "the translator returns dialogue with text {string} and no speaker")]
 fn translator_returns_speakerless(world: &mut KotobaWorld, text: String) {
     let subtitle = Subtitle::builder()
-        .dialogue(DialogueText::new(&text).unwrap())
+        .translations(primary_only(world, &text))
         .build();
     world.translator.returns(DialogueTranslation::Dialogue {
         detected_source_lang: Some(LanguageCode::japanese()),
         subtitle,
     });
+}
+
+fn translations_from_table(step: &Step) -> Translations {
+    let rows = step.table().expect("a translations table").rows.iter();
+    let lines: Vec<TranslatedLine> = rows
+        .map(|row| {
+            let lang = LanguageCode::new(row[0].trim()).expect("valid language code");
+            let text = DialogueText::new(row[1].trim()).expect("non-empty text");
+            TranslatedLine::new(lang, text)
+        })
+        .collect();
+    Translations::new(lines).expect("at least one translation")
+}
+
+#[given(expr = "the translator returns dialogue from {string} with translations:")]
+fn translator_returns_multi_language(world: &mut KotobaWorld, step: &Step, speaker: String) {
+    let subtitle = Subtitle::builder()
+        .translations(translations_from_table(step).with_primary_speaker(
+            SpeakerName::new(&speaker).ok(),
+        ))
+        .build();
+    world.translator.returns(DialogueTranslation::Dialogue {
+        detected_source_lang: Some(LanguageCode::japanese()),
+        subtitle,
+    });
+}
+
+/// `| lang | speaker | text |` — the speaker column may be blank.
+#[given(expr = "the translator returns dialogue with speakers and translations:")]
+fn translator_returns_with_speakers(world: &mut KotobaWorld, step: &Step) {
+    let rows = step.table().expect("a translations table").rows.iter();
+    let lines: Vec<TranslatedLine> = rows
+        .map(|row| {
+            let lang = LanguageCode::new(row[0].trim()).expect("valid language code");
+            let speaker = SpeakerName::new(row[1].trim()).ok();
+            let text = DialogueText::new(row[2].trim()).expect("non-empty text");
+            TranslatedLine::new(lang, text).with_speaker(speaker)
+        })
+        .collect();
+    let subtitle = Subtitle::builder()
+        .translations(Translations::new(lines).expect("at least one translation"))
+        .build();
+    world.translator.returns(DialogueTranslation::Dialogue {
+        detected_source_lang: Some(LanguageCode::japanese()),
+        subtitle,
+    });
+}
+
+#[then(expr = "the revealed speaker for {string} is {string}")]
+fn revealed_speaker_for(world: &mut KotobaWorld, lang: String, expected: String) {
+    let code = LanguageCode::new(&lang).expect("valid language");
+    let subtitle = world.last_subtitle();
+    let line = subtitle
+        .translations()
+        .for_language(&code)
+        .unwrap_or_else(|| panic!("no {lang} line"));
+    assert_eq!(line.speaker().map(|s| s.as_str()), Some(expected.as_str()));
+}
+
+#[then(expr = "the revealed subtitle has no speaker for {string}")]
+fn revealed_no_speaker_for(world: &mut KotobaWorld, lang: String) {
+    let code = LanguageCode::new(&lang).expect("valid language");
+    let subtitle = world.last_subtitle();
+    let line = subtitle
+        .translations()
+        .for_language(&code)
+        .unwrap_or_else(|| panic!("no {lang} line"));
+    assert!(line.speaker().is_none());
+}
+
+#[then(expr = "the revealed subtitle has {int} translation lines")]
+fn revealed_subtitle_translation_count(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(world.last_subtitle().translations().count(), expected);
+}
+
+#[then(expr = "the revealed translation for {string} is {string}")]
+fn revealed_translation_for(world: &mut KotobaWorld, lang: String, expected: String) {
+    let code = LanguageCode::new(&lang).expect("valid language");
+    let subtitle = world.last_subtitle();
+    let line = subtitle
+        .translations()
+        .for_language(&code)
+        .unwrap_or_else(|| panic!("no {lang} line in {:?}", subtitle.translations()));
+    assert_eq!(line.text().as_str(), expected);
+}
+
+#[then(expr = "the primary revealed translation is in {string}")]
+fn primary_translation_language(world: &mut KotobaWorld, expected: String) {
+    assert_eq!(
+        world.last_subtitle().translations().primary().language().as_str(),
+        expected
+    );
 }
 
 #[given("the translator reports no dialogue")]
@@ -475,7 +666,8 @@ async fn frame_translated_and_revealed(world: &mut KotobaWorld) {
     let use_case = TranslateDialogue::new(
         Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
         Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
-    );
+    )
+    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
     let view = RevealView {
         viewport_w: TEST_VIEWPORT_W,
         viewport_h: TEST_VIEWPORT_H,
@@ -483,16 +675,65 @@ async fn frame_translated_and_revealed(world: &mut KotobaWorld) {
         show_original: true,
         auto_hide: world.auto_hide,
     };
+    let shown = displayed(world);
     let result = use_case
         .run(
             &screenshot,
-            &world.target_lang,
+            &target_lang_vec(world),
             None,
             view,
             &mut world.session,
+            shown,
+            world.ocr_text.as_deref(),
         )
         .await;
     world.last_translate = Some(result);
+}
+
+#[given(expr = "showing the overlay takes {int} milliseconds")]
+fn overlay_show_takes_ms(world: &mut KotobaWorld, ms: u64) {
+    world.overlay_delays.set_show_ms(ms);
+}
+
+/// Mirrors what `run_translation_job` does when newer text arrives: the
+/// in-flight reveal future is simply dropped, mid-await.
+///
+/// Deterministic by construction — poll once (the overlay's show delay
+/// guarantees that poll suspends), then drop. A wall-clock timeout would be
+/// racy here: `tokio::time::timeout` polls the inner future first, so a task
+/// descheduled past the delay reports success despite the deadline.
+#[when("a reveal is cancelled while the overlay is mid-show")]
+async fn reveal_cancelled_mid_show(world: &mut KotobaWorld) {
+    let screenshot = Screenshot::new(vec![7, 7, 7, 7], 1920, 1080).unwrap();
+    let use_case = TranslateDialogue::new(
+        Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
+        Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
+    )
+    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
+    let view = RevealView {
+        viewport_w: TEST_VIEWPORT_W,
+        viewport_h: TEST_VIEWPORT_H,
+        speed: world.reveal_speed.unwrap_or(TypewriterSpeed::Immediate),
+        show_original: true,
+        auto_hide: world.auto_hide,
+    };
+    let langs = target_lang_vec(world);
+    let shown = displayed(world);
+    let mut job = Box::pin(use_case.run(
+        &screenshot,
+        &langs,
+        None,
+        view,
+        &mut world.session,
+        shown,
+        world.ocr_text.as_deref(),
+    ));
+    let first = futures::poll!(job.as_mut());
+    assert!(
+        first.is_pending(),
+        "the reveal completed on its first poll — nothing was cancelled: {first:?}"
+    );
+    drop(job);
 }
 
 #[then("the overlay shows a subtitle")]
@@ -527,6 +768,29 @@ fn revealed_subtitle_original(world: &mut KotobaWorld, expected: String) {
 #[then("the revealed subtitle has no speaker")]
 fn revealed_subtitle_no_speaker(world: &mut KotobaWorld) {
     assert!(world.last_subtitle().speaker().is_none());
+}
+
+fn overlay_frame_count(world: &KotobaWorld) -> usize {
+    let log = world.overlay_log.lock().unwrap();
+    log.shows.len() + log.updates.len()
+}
+
+#[then(expr = "the overlay has received exactly {int} frame")]
+fn overlay_frames_exactly(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(
+        overlay_frame_count(world),
+        expected,
+        "the band was redrawn when it should have been left alone"
+    );
+}
+
+#[then(expr = "the overlay has received more than {int} frame")]
+fn overlay_frames_more_than(world: &mut KotobaWorld, floor: usize) {
+    let got = overlay_frame_count(world);
+    assert!(
+        got > floor,
+        "expected the band to be redrawn, but it received {got} frames"
+    );
 }
 
 #[then("the overlay was never touched")]
@@ -602,7 +866,8 @@ async fn frame_translated_with_game_context(world: &mut KotobaWorld) {
     let use_case = TranslateDialogue::new(
         Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
         Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
-    );
+    )
+    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
     let view = RevealView {
         viewport_w: TEST_VIEWPORT_W,
         viewport_h: TEST_VIEWPORT_H,
@@ -611,13 +876,16 @@ async fn frame_translated_with_game_context(world: &mut KotobaWorld) {
         auto_hide: world.auto_hide,
     };
     let game = world.game_probe.current().ok().flatten();
+    let shown = displayed(world);
     let result = use_case
         .run(
             &screenshot,
-            &world.target_lang,
+            &target_lang_vec(world),
             game.as_ref(),
             view,
             &mut world.session,
+            shown,
+            world.ocr_text.as_deref(),
         )
         .await;
     world.last_translate = Some(result);
@@ -925,6 +1193,262 @@ async fn overlay_dismissed(world: &mut KotobaWorld) {
 #[then("the overlay is hidden")]
 fn overlay_is_hidden(world: &mut KotobaWorld) {
     assert!(!world.session.is_visible());
+}
+
+// --- Session transcript & Anki export ---
+
+#[given(expr = "a session transcript recorder for source language {string}")]
+fn transcript_recorder(world: &mut KotobaWorld, lang: String) {
+    world.transcript_store = Arc::new(FakeTranscriptStore::new());
+    world.transcript_recorder = Some(RecordTranscript::new(
+        Arc::clone(&world.transcript_store) as Arc<dyn TranscriptStore>,
+    ));
+    world.transcript_source = Some(LanguageCode::new(&lang).expect("source language"));
+}
+
+fn transcript_subtitle(
+    original: &str,
+    speaker: Option<&str>,
+    lines: Vec<(&str, &str)>,
+) -> Subtitle {
+    let translations = Translations::new(
+        lines
+            .into_iter()
+            .map(|(lang, text)| {
+                TranslatedLine::new(
+                    LanguageCode::new(lang).expect("line language"),
+                    DialogueText::new(text).expect("line text"),
+                )
+            })
+            .collect(),
+    )
+    .expect("translations")
+    .with_primary_speaker(speaker.map(|s| SpeakerName::new(s).expect("speaker")));
+    Subtitle::builder()
+        .translations(translations)
+        .original(OriginalText::new(original).expect("original"))
+        .build()
+}
+
+async fn record_line(world: &mut KotobaWorld, subtitle: Subtitle) {
+    let source = world
+        .transcript_source
+        .clone()
+        .expect("no transcript recorder configured");
+    world
+        .transcript_recorder
+        .as_mut()
+        .expect("no transcript recorder configured")
+        .record(&source, &subtitle)
+        .await
+        .expect("recording failed");
+}
+
+#[given(expr = "a line originally {string} translated to en {string} and ru {string} is recorded")]
+#[when(expr = "a line originally {string} translated to en {string} and ru {string} is recorded")]
+async fn record_line_en_ru(world: &mut KotobaWorld, original: String, en: String, ru: String) {
+    let subtitle = transcript_subtitle(
+        &original,
+        None,
+        vec![("en", en.as_str()), ("ru", ru.as_str())],
+    );
+    record_line(world, subtitle).await;
+}
+
+#[given(expr = "a line originally {string} translated to en {string} is recorded")]
+#[when(expr = "a line originally {string} translated to en {string} is recorded")]
+async fn record_line_en(world: &mut KotobaWorld, original: String, en: String) {
+    let subtitle = transcript_subtitle(&original, None, vec![("en", en.as_str())]);
+    record_line(world, subtitle).await;
+}
+
+#[given(
+    expr = "a line originally {string} spoken by {string} translated to en {string} is recorded"
+)]
+#[when(
+    expr = "a line originally {string} spoken by {string} translated to en {string} is recorded"
+)]
+async fn record_line_spoken_en(
+    world: &mut KotobaWorld,
+    original: String,
+    speaker: String,
+    en: String,
+) {
+    let subtitle = transcript_subtitle(&original, Some(&speaker), vec![("en", en.as_str())]);
+    record_line(world, subtitle).await;
+}
+
+#[then(expr = "the transcript holds {int} entry")]
+#[then(expr = "the transcript holds {int} entries")]
+fn transcript_holds(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(world.transcript_store.count(), expected);
+}
+
+fn parse_directions(spec: &str) -> Vec<CardDirection> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (front, back) = pair.split_once("->").expect("direction as front->back");
+            CardDirection::new(
+                LanguageCode::new(front.trim()).expect("front language"),
+                LanguageCode::new(back.trim()).expect("back language"),
+            )
+            .expect("direction")
+        })
+        .collect()
+}
+
+#[when(expr = "cards are built for directions {string}")]
+async fn cards_built(world: &mut KotobaWorld, spec: String) {
+    let entries: Vec<TranscriptEntry> = world
+        .transcript_store
+        .load()
+        .await
+        .expect("transcript load");
+    world.built_cards = build_anki_cards(&entries, &parse_directions(&spec));
+}
+
+#[then(expr = "{int} card is built")]
+#[then(expr = "{int} cards are built")]
+fn cards_built_count(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(world.built_cards.len(), expected, "{:?}", world.built_cards);
+}
+
+#[then(expr = "a card reads {string} on the front and {string} on the back")]
+fn a_card_reads(world: &mut KotobaWorld, front: String, back: String) {
+    assert!(
+        world
+            .built_cards
+            .iter()
+            .any(|c| c.front().as_str() == front && c.back().as_str() == back),
+        "no card {front:?} -> {back:?} in {:?}",
+        world.built_cards
+    );
+}
+
+async fn export_cards(world: &mut KotobaWorld, deck: &str, audio: CardAudio) {
+    let use_case = ExportAnki::new(
+        Arc::clone(&world.speech) as Arc<dyn SpeechSynthesizer>,
+        Arc::clone(&world.card_exporter) as Arc<dyn CardExporter>,
+    );
+    let deck = DeckName::new(deck).expect("deck name");
+    world.last_export = Some(use_case.run(&world.built_cards, &deck, audio).await);
+}
+
+#[when(expr = "the cards are exported to deck {string} with front audio")]
+async fn cards_exported_with_audio(world: &mut KotobaWorld, deck: String) {
+    export_cards(world, &deck, CardAudio::FrontVoice).await;
+}
+
+#[when(expr = "the cards are exported to deck {string} without audio")]
+async fn cards_exported_without_audio(world: &mut KotobaWorld, deck: String) {
+    export_cards(world, &deck, CardAudio::Silent).await;
+}
+
+#[then(expr = "the exporter received {int} note in deck {string}")]
+#[then(expr = "the exporter received {int} notes in deck {string}")]
+fn exporter_received(world: &mut KotobaWorld, expected: usize, deck: String) {
+    let notes = world.card_exporter.notes();
+    assert_eq!(notes.len(), expected, "{notes:?}");
+    assert!(notes.iter().all(|n| n.deck == deck), "{notes:?}");
+}
+
+#[then("every exported note carries audio voicing its front text")]
+fn notes_carry_front_audio(world: &mut KotobaWorld) {
+    for note in world.card_exporter.notes() {
+        let language = LanguageCode::new(&note.front_language).expect("note language");
+        let text = DialogueText::new(&note.front).expect("note front");
+        assert_eq!(
+            note.audio.as_deref(),
+            Some(fake_voice_bytes(&language, &text).as_slice()),
+            "note {:?} does not voice its front",
+            note.front
+        );
+    }
+}
+
+#[then("no exported note carries audio")]
+fn notes_carry_no_audio(world: &mut KotobaWorld) {
+    assert!(world.card_exporter.notes().iter().all(|n| n.audio.is_none()));
+}
+
+#[then(expr = "speech was synthesized {int} time")]
+#[then(expr = "speech was synthesized {int} times")]
+fn speech_call_count(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(world.speech.call_count(), expected);
+}
+
+#[given(expr = "Anki already holds a note fronted {string}")]
+fn anki_already_holds(world: &mut KotobaWorld, front: String) {
+    world.card_exporter.pretend_note_exists(&front);
+}
+
+#[then("the exporter was told the batch is complete")]
+fn exporter_finished(world: &mut KotobaWorld) {
+    assert_eq!(world.card_exporter.finished_decks().len(), 1);
+}
+
+fn export_report(world: &KotobaWorld) -> ExportReport {
+    world
+        .last_export
+        .clone()
+        .expect("no export ran")
+        .expect("export failed")
+}
+
+#[then(expr = "the export report counts {int} added")]
+fn report_counts_added(world: &mut KotobaWorld, added: usize) {
+    assert_eq!(export_report(world).added, added);
+}
+
+#[then(expr = "the export report counts {int} added and {int} duplicate")]
+fn report_counts_added_and_duplicate(world: &mut KotobaWorld, added: usize, duplicates: usize) {
+    let report = export_report(world);
+    assert_eq!((report.added, report.duplicates), (added, duplicates));
+}
+
+// --- AI revision ---
+
+#[given(expr = "the judge deems {string} game chrome")]
+fn judge_deems_chrome(world: &mut KotobaWorld, original: String) {
+    world.judge.deem_chrome(&original);
+}
+
+#[when("the transcript is revised")]
+async fn transcript_revised(world: &mut KotobaWorld) {
+    let entries: Vec<TranscriptEntry> = world
+        .transcript_store
+        .load()
+        .await
+        .expect("transcript load");
+    let revise = ReviseTranscript::new(Arc::clone(&world.judge) as Arc<dyn DialogueJudge>);
+    let verdicts = revise.run(&entries).await.expect("revision failed");
+    world.last_revision = entries.into_iter().zip(verdicts).collect();
+}
+
+fn revision_verdict(world: &KotobaWorld, original: &str) -> LineVerdict {
+    world
+        .last_revision
+        .iter()
+        .find(|(entry, _)| entry.identity() == original)
+        .map(|(_, verdict)| *verdict)
+        .unwrap_or_else(|| panic!("no revised line {original:?}"))
+}
+
+#[then(expr = "the revision drops {string}")]
+fn revision_drops(world: &mut KotobaWorld, original: String) {
+    assert_eq!(revision_verdict(world, &original), LineVerdict::Noise);
+}
+
+#[then(expr = "the revision keeps {string}")]
+fn revision_keeps(world: &mut KotobaWorld, original: String) {
+    assert_eq!(revision_verdict(world, &original), LineVerdict::Dialogue);
+}
+
+#[then(expr = "the judge was consulted on {int} lines")]
+fn judge_consulted(world: &mut KotobaWorld, expected: usize) {
+    assert_eq!(world.judge.asked_count(), expected);
 }
 
 #[tokio::main]

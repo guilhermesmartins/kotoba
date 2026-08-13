@@ -1,12 +1,16 @@
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowSharingType,
 };
 use objc2_foundation::MainThreadMarker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-const NS_STATUS_WINDOW_LEVEL: isize = 25;
+/// `NSScreenSaverWindowLevel`. `NSStatusWindowLevel` (25) is below another
+/// app's native-fullscreen window, so the band vanishes the moment a game
+/// goes fullscreen even though `CanJoinAllSpaces` puts it on the right Space.
+const NS_OVERLAY_WINDOW_LEVEL: isize = 1000;
 
 pub fn set_accessory_activation_policy() {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -24,15 +28,20 @@ pub fn configure_for_overlay(window: &Window) {
             | NSWindowCollectionBehavior::Stationary
             | NSWindowCollectionBehavior::IgnoresCycle;
         ns_window.setCollectionBehavior(behavior);
-        ns_window.setLevel(NS_STATUS_WINDOW_LEVEL);
+        ns_window.setLevel(NS_OVERLAY_WINDOW_LEVEL);
         ns_window.setHasShadow(false);
         ns_window.setIgnoresMouseEvents(true);
+        // Excluded from screen capture (CGWindowListCreateImage skips
+        // sharing-none windows): the watcher must never OCR its own band, or
+        // it re-translates its own subtitle and the blank read that would
+        // hide it never comes.
+        ns_window.setSharingType(NSWindowSharingType::None);
     }
 }
 
 pub fn raise_to_front(window: &Window) {
     if let Some(ns_window) = ns_window(window) {
-        ns_window.setLevel(NS_STATUS_WINDOW_LEVEL);
+        ns_window.setLevel(NS_OVERLAY_WINDOW_LEVEL);
         ns_window.orderFrontRegardless();
     }
 }

@@ -16,6 +16,12 @@ pub enum OverlayError {
 
 #[async_trait]
 pub trait OverlayHidden: Send {
+    /// A second handle to the same overlay. `OverlaySession` parks one of
+    /// these before awaiting a transition, so a transition that is cancelled
+    /// mid-await — the reveal being replaced by a newer line — leaves the
+    /// session holding a usable handle instead of nothing.
+    fn duplicate(&self) -> Box<dyn OverlayHidden>;
+
     async fn show(
         self: Box<Self>,
         frame: OverlayFrame,
@@ -24,6 +30,7 @@ pub trait OverlayHidden: Send {
 
 #[async_trait]
 pub trait OverlayVisible: Send {
+    fn duplicate(&self) -> Box<dyn OverlayVisible>;
     async fn update(&mut self, frame: OverlayFrame) -> Result<(), OverlayError>;
     async fn hide(self: Box<Self>) -> Result<Box<dyn OverlayHidden>, OverlayError>;
 }
@@ -56,24 +63,33 @@ impl OverlaySession {
 
     pub async fn show_or_update(&mut self, frame: OverlayFrame) -> Result<(), OverlayError> {
         let taken = self.state.take().ok_or(OverlayError::InvalidState)?;
-        let new_state = match taken {
-            OverlayHandle::Hidden(h) => OverlayHandle::Visible(h.show(frame).await?),
-            OverlayHandle::Visible(mut v) => {
-                v.update(frame).await?;
-                OverlayHandle::Visible(v)
+        match taken {
+            OverlayHandle::Hidden(h) => {
+                self.state = Some(OverlayHandle::Hidden(h.duplicate()));
+                let visible = h.show(frame).await?;
+                self.state = Some(OverlayHandle::Visible(visible));
             }
-        };
-        self.state = Some(new_state);
+            OverlayHandle::Visible(mut v) => {
+                self.state = Some(OverlayHandle::Visible(v.duplicate()));
+                v.update(frame).await?;
+                self.state = Some(OverlayHandle::Visible(v));
+            }
+        }
         Ok(())
     }
 
     pub async fn hide(&mut self) -> Result<(), OverlayError> {
         let taken = self.state.take().ok_or(OverlayError::InvalidState)?;
-        let new_state = match taken {
-            OverlayHandle::Visible(v) => OverlayHandle::Hidden(v.hide().await?),
-            OverlayHandle::Hidden(h) => OverlayHandle::Hidden(h),
-        };
-        self.state = Some(new_state);
+        match taken {
+            OverlayHandle::Visible(v) => {
+                self.state = Some(OverlayHandle::Visible(v.duplicate()));
+                let hidden = v.hide().await?;
+                self.state = Some(OverlayHandle::Hidden(hidden));
+            }
+            OverlayHandle::Hidden(h) => {
+                self.state = Some(OverlayHandle::Hidden(h));
+            }
+        }
         Ok(())
     }
 

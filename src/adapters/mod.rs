@@ -1,5 +1,9 @@
+pub mod anki_connect;
 pub mod api_key;
+pub mod apkg_file;
 pub mod capture_fixture;
+#[cfg(feature = "settings-ui")]
+pub mod export_ui;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod capture_wayland;
 pub mod capture_xcap;
@@ -18,5 +22,8 @@ pub mod overlay_window;
 pub mod phash_hasher;
 pub mod secret_keyring;
 pub mod settings_fs;
+pub mod transcript_fs;
+pub mod translation_cache_lru;
+pub mod tts_openai;
 pub mod settings_ui;
 pub mod subtitle;

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,13 +21,15 @@ use kotoba::adapters::overlay_window::BAND_HEIGHT_RATIO;
 use kotoba::adapters::phash_hasher::PHashHasher;
 use kotoba::adapters::secret_keyring::KeyringSecretStore;
 use kotoba::adapters::settings_fs::FsSettingsStore;
+use kotoba::adapters::transcript_fs::FsTranscriptStore;
+use kotoba::adapters::translation_cache_lru::LruTranslationCache;
 use kotoba::adapters::subtitle::BandRenderer;
 use kotoba::cli::Cli;
 use kotoba::domain::dialogue::DialogueTranslation;
 use kotoba::domain::game_context::GameContext;
 use kotoba::domain::glossary::Glossary;
 use kotoba::domain::hotkey::HotkeyCombo;
-use kotoba::domain::language::LanguageCode;
+use kotoba::domain::language::{LanguageCode, TargetLanguages};
 use kotoba::domain::monitor::{MonitorInfo, MonitorSelection};
 use kotoba::domain::provider::{ApiKey, BaseUrl, ProviderConfig, ProviderKind, SecretRef};
 use kotoba::domain::screenshot::Screenshot;
@@ -34,6 +37,7 @@ use kotoba::domain::settings::{ModelName, Settings};
 use kotoba::domain::subtitle::Subtitle;
 use kotoba::domain::typewriter::{RevealProgress, TypewriterSpeed};
 use kotoba::domain::usecase::cycle_speed::CycleSpeed;
+use kotoba::domain::usecase::record_transcript::RecordTranscript;
 use kotoba::domain::usecase::translate_dialogue::{RevealView, TranslateDialogue};
 use kotoba::domain::usecase::watch::{Watch, WatchConfig, WatchOutcome, WatchState};
 use kotoba::ports::change_detector::ChangeDetector;
@@ -49,6 +53,8 @@ use kotoba::ports::screen_capture::ScreenCapture;
 use kotoba::ports::secret_store::SecretStore;
 use kotoba::ports::settings_store::SettingsStore;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
+use kotoba::ports::transcript_store::TranscriptStore;
+use kotoba::ports::translation_cache::TranslationCache;
 
 const DEFAULT_FONT_MACOS: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
 
@@ -72,6 +78,17 @@ fn main() -> anyhow::Result<()> {
 
     if cli.settings_ui {
         return launch_settings_ui();
+    }
+
+    if cli.revise_transcript {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(run_revise_transcript(&cli));
+    }
+
+    if cli.anki_export {
+        return launch_anki_export();
     }
 
     if cli.set_api_key {
@@ -153,6 +170,139 @@ fn launch_settings_ui() -> anyhow::Result<()> {
     ))
 }
 
+/// Headless twin of the export UI's revision button, but in place: the
+/// transcript file is rewritten with only the lines the model judged to be
+/// dialogue. What was dropped is printed so nothing disappears silently.
+async fn run_revise_transcript(cli: &Cli) -> anyhow::Result<()> {
+    use kotoba::domain::transcript::LineVerdict;
+    use kotoba::domain::usecase::revise_transcript::ReviseTranscript;
+    use kotoba::ports::dialogue_judge::DialogueJudge;
+
+    let store = FsTranscriptStore::at_project_dirs().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let entries = store.load().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    if entries.is_empty() {
+        println!("transcript is empty; nothing to revise");
+        return Ok(());
+    }
+
+    let settings_store = Arc::new(FsSettingsStore::at_project_dirs()?);
+    let settings = load_settings(cli, settings_store.as_ref()).await?;
+    let kind = settings.provider().kind();
+    let env_value = std::env::var(kind.env_var()).ok();
+    let secret_store = KeyringSecretStore::new();
+    let (api_key, _) =
+        resolve_api_key(kind, env_value, &secret_store).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let judge: Arc<dyn DialogueJudge> = Arc::new(
+        kotoba::adapters::llm::OpenAiCompatJudge::build(settings.provider(), api_key)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+
+    println!(
+        "asking {} about {} transcript line(s)…",
+        settings.provider().model().as_str(),
+        entries.len()
+    );
+    let verdicts = ReviseTranscript::new(judge)
+        .run(&entries)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let mut kept: Vec<&kotoba::domain::transcript::TranscriptEntry> = Vec::new();
+    let mut dropped: Vec<&str> = Vec::new();
+    for (entry, verdict) in entries.iter().zip(&verdicts) {
+        match verdict {
+            LineVerdict::Dialogue => kept.push(entry),
+            LineVerdict::Noise => dropped.push(entry.identity()),
+        }
+    }
+
+    if dropped.is_empty() {
+        println!("every line reads as dialogue; transcript unchanged");
+        return Ok(());
+    }
+    store.clear().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    for entry in &kept {
+        store.append(entry).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    println!("kept {} dialogue line(s), dropped {}:", kept.len(), dropped.len());
+    for line in dropped {
+        println!("  - {line}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "settings-ui")]
+fn launch_anki_export() -> anyhow::Result<()> {
+    use kotoba::adapters::anki_connect::AnkiConnectExporter;
+    use kotoba::adapters::tts_openai::OpenAiSpeechSynthesizer;
+    use kotoba::ports::card_exporter::CardExporter;
+    use kotoba::ports::dialogue_judge::DialogueJudge;
+    use kotoba::ports::speech_synthesizer::SpeechSynthesizer;
+    use kotoba::ports::transcript_store::TranscriptStore;
+
+    let store: Arc<dyn TranscriptStore> =
+        Arc::new(FsTranscriptStore::at_project_dirs().map_err(|e| anyhow::anyhow!("{e}"))?);
+
+    // Audio always comes from OpenAI regardless of the translation provider;
+    // without a key the review still works, cards just export silent.
+    let secret_store = KeyringSecretStore::new();
+    let env_value = std::env::var(ProviderKind::OpenAi.env_var()).ok();
+    let synthesizer: Option<Arc<dyn SpeechSynthesizer>> =
+        match resolve_api_key(ProviderKind::OpenAi, env_value, &secret_store) {
+            Ok((key, _)) => Some(Arc::new(
+                OpenAiSpeechSynthesizer::new(key).map_err(|e| anyhow::anyhow!("{e}"))?,
+            )),
+            Err(e) => {
+                tracing::warn!(target: "kotoba::anki", "{e}; card audio disabled");
+                None
+            }
+        };
+
+    // The AI revision speaks through the translation provider; no key just
+    // greys the button out.
+    let judge: Option<Arc<dyn DialogueJudge>> = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let settings_store = FsSettingsStore::at_project_dirs()?;
+        let settings = runtime.block_on(async { settings_store.load().await });
+        match settings {
+            Ok(settings) => {
+                let kind = settings.provider().kind();
+                let env_value = std::env::var(kind.env_var()).ok();
+                match resolve_api_key(kind, env_value, &secret_store) {
+                    Ok((key, _)) => {
+                        kotoba::adapters::llm::OpenAiCompatJudge::build(settings.provider(), key)
+                            .map(|j| Arc::new(j) as Arc<dyn DialogueJudge>)
+                            .ok()
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "kotoba::anki", "{e}; AI revision disabled");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "kotoba::anki", error = %e, "no settings; AI revision disabled");
+                None
+            }
+        }
+    };
+
+    let exporter: Arc<dyn CardExporter> =
+        Arc::new(AnkiConnectExporter::new().map_err(|e| anyhow::anyhow!("{e}"))?);
+
+    kotoba::adapters::export_ui::run_export_ui(store, synthesizer, judge, exporter)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(not(feature = "settings-ui"))]
+fn launch_anki_export() -> anyhow::Result<()> {
+    Err(anyhow::anyhow!(
+        "--anki-export requires the `settings-ui` build feature; rebuild with `cargo build --features settings-ui`"
+    ))
+}
+
 fn run_set_api_key(cli: &Cli) -> anyhow::Result<()> {
     let kind = match cli.provider.as_deref() {
         Some(raw) => parse_provider_kind(raw)?,
@@ -196,8 +346,26 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     let capture: Arc<dyn ScreenCapture> = build_screen_capture(monitor.clone()).await?;
     let probe: Arc<dyn GameContextProbe> = Arc::new(ActiveWinProbe::new());
 
-    let translate_uc = TranslateDialogue::new(Arc::clone(&translator), Arc::clone(&renderer));
+    // A playthrough re-reads the same lines constantly; 256 is plenty to
+    // cover a scene without letting a long session grow unbounded.
+    let translation_cache: Arc<dyn TranslationCache> = Arc::new(LruTranslationCache::new(
+        NonZeroUsize::new(256).unwrap_or(NonZeroUsize::MIN),
+    ));
+    let translate_uc = TranslateDialogue::new(Arc::clone(&translator), Arc::clone(&renderer))
+        .with_cache(Arc::clone(&translation_cache));
     let cycle_speed_uc = CycleSpeed::new(Arc::clone(&store) as Arc<dyn SettingsStore>);
+
+    // Every revealed line lands in the transcript for the post-session Anki
+    // review; losing the transcript is not worth losing the overlay over.
+    let mut transcript_recorder = match FsTranscriptStore::at_project_dirs() {
+        Ok(transcript_store) => Some(RecordTranscript::new(
+            Arc::new(transcript_store) as Arc<dyn TranscriptStore>
+        )),
+        Err(e) => {
+            tracing::warn!(target: "kotoba::worker", error = %e, "transcript unavailable; session review disabled");
+            None
+        }
+    };
 
     let listener: Box<dyn HotkeyListener> = build_hotkey_listener(
         settings.translate_hotkey(),
@@ -217,7 +385,10 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
         let change_detector: Arc<dyn ChangeDetector> =
             build_change_detector(Arc::clone(&capture), &monitor)?;
         let interval_ms = settings.watch_interval_ms();
-        let watch_uc = Watch::new(capture, ocr, change_detector, WatchConfig::default());
+        let watch_config = WatchConfig::default()
+            .with_hide_delay(settings.hide_delay_ms(), interval_ms)
+            .with_settle_delay(settings.settle_delay_ms(), interval_ms);
+        let watch_uc = Watch::new(capture, ocr, change_detector, watch_config);
         tokio::spawn(async move {
             let mut state = WatchState::new();
             let mut tick =
@@ -236,7 +407,11 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                             chars = text.chars().count(),
                             "watch detected new text"
                         );
-                        if watch_tx.send(WatchSignal::NewText(screenshot)).is_err() {
+                        let detected = Detected {
+                            ocr_text: Some(text.clone()),
+                            screenshot,
+                        };
+                        if watch_tx.send(WatchSignal::NewText(detected)).is_err() {
                             break;
                         }
                     }
@@ -271,12 +446,12 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
         settings.provider().model().as_str(),
     );
 
-    let mut pending: Option<Screenshot> = None;
+    let mut pending: Option<Detected> = None;
     loop {
-        if let Some(screenshot) = pending.take() {
+        if let Some(detected) = pending.take() {
             let interrupt = run_translation_job(
                 &translate_uc,
-                &screenshot,
+                &detected,
                 &settings,
                 probe.as_ref(),
                 band_w,
@@ -286,6 +461,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                 listener.as_ref(),
                 &mut watch_rx,
                 &watch_active,
+                &mut transcript_recorder,
             )
             .await;
             match interrupt {
@@ -300,7 +476,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                     hide_subtitle(&mut session, &mut last_subtitle).await;
                 }
                 JobInterrupt::TranslateNow => match capture.capture_primary().await {
-                    Ok(shot) => pending = Some(shot),
+                    Ok(shot) => pending = Some(Detected::from_capture(shot)),
                     Err(e) => {
                         tracing::error!(target: "kotoba::worker", error = %e, "capture failed")
                     }
@@ -322,7 +498,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                     HotkeyEvent::TranslateNow => {
                         tracing::info!(target: "kotoba::worker", "translate-now pressed");
                         match capture.capture_primary().await {
-                            Ok(shot) => pending = Some(shot),
+                            Ok(shot) => pending = Some(Detected::from_capture(shot)),
                             Err(e) => tracing::error!(target: "kotoba::worker", error = %e, "capture failed"),
                         }
                     }
@@ -357,14 +533,31 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     Ok(())
 }
 
+/// A frame worth translating, plus what the OCR gate read from it. The text
+/// is the cache key; the hotkey path has no OCR reading and so cannot hit the
+/// cache.
+struct Detected {
+    ocr_text: Option<String>,
+    screenshot: Screenshot,
+}
+
+impl Detected {
+    fn from_capture(screenshot: Screenshot) -> Self {
+        Self {
+            ocr_text: None,
+            screenshot,
+        }
+    }
+}
+
 enum WatchSignal {
-    NewText(Screenshot),
+    NewText(Detected),
     Vanished,
 }
 
 enum JobInterrupt {
     Finished,
-    Replace(Screenshot),
+    Replace(Detected),
     Hide,
     TranslateNow,
     Dismiss,
@@ -378,9 +571,9 @@ async fn handle_watch_signal(
     settings: &Settings,
     session: &mut OverlaySession,
     last_subtitle: &mut Option<Subtitle>,
-) -> Option<Screenshot> {
+) -> Option<Detected> {
     match signal {
-        WatchSignal::NewText(screenshot) => Some(screenshot),
+        WatchSignal::NewText(detected) => Some(detected),
         WatchSignal::Vanished => {
             if settings.auto_hide() {
                 tracing::info!(target: "kotoba::worker", "dialogue left the screen; hiding subtitle");
@@ -404,7 +597,7 @@ async fn hide_subtitle(session: &mut OverlaySession, last_subtitle: &mut Option<
 #[allow(clippy::too_many_arguments)]
 async fn run_translation_job(
     translate_uc: &TranslateDialogue,
-    screenshot: &Screenshot,
+    detected: &Detected,
     settings: &Settings,
     probe: &dyn GameContextProbe,
     band_w: u32,
@@ -414,6 +607,7 @@ async fn run_translation_job(
     listener: &dyn HotkeyListener,
     watch_rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchSignal>,
     watch_active: &Arc<AtomicBool>,
+    transcript_recorder: &mut Option<RecordTranscript>,
 ) -> JobInterrupt {
     let game: Option<GameContext> = if settings.game_context_enabled() {
         probe.current().ok().flatten()
@@ -428,12 +622,15 @@ async fn run_translation_job(
         auto_hide: settings.auto_hide(),
     };
 
+    let langs = settings.target_languages();
     let job = translate_uc.run(
-        screenshot,
-        settings.target_language(),
+        &detected.screenshot,
+        &langs,
         game.as_ref(),
         view,
         session,
+        last_subtitle.clone(),
+        detected.ocr_text.as_deref(),
     );
     tokio::pin!(job);
 
@@ -447,6 +644,13 @@ async fn run_translation_job(
                             chars = subtitle.dialogue().as_str().chars().count(),
                             "subtitle revealed"
                         );
+                        if let Some(recorder) = transcript_recorder.as_mut()
+                            && let Err(e) = recorder
+                                .record(settings.source_language(), &subtitle)
+                                .await
+                        {
+                            tracing::warn!(target: "kotoba::worker", error = %e, "transcript record failed");
+                        }
                         *last_subtitle = Some(subtitle);
                     }
                     Ok(None) => {
@@ -636,8 +840,12 @@ fn apply_cli_overrides(settings: Settings, cli: &Cli) -> anyhow::Result<Settings
         let provider = s.provider().clone().with_model(ModelName::new(raw)?);
         s = s.with_provider(provider);
     }
-    if let Some(lang) = cli.language.as_deref() {
-        s = s.with_target_language(LanguageCode::new(lang)?);
+    if let Some(raw) = cli.language.as_deref() {
+        let targets = TargetLanguages::parse(raw)?;
+        s = s.with_target_languages(
+            targets.primary().clone(),
+            targets.additional().to_vec(),
+        );
     }
     if let Some(lang) = cli.source_language.as_deref() {
         s = s.with_source_language(LanguageCode::new(lang)?);
@@ -653,6 +861,12 @@ fn apply_cli_overrides(settings: Settings, cli: &Cli) -> anyhow::Result<Settings
     }
     if let Some(ms) = cli.watch_interval_ms {
         s = s.with_watch_interval_ms(ms);
+    }
+    if let Some(ms) = cli.hide_delay_ms {
+        s = s.with_hide_delay_ms(ms);
+    }
+    if let Some(ms) = cli.settle_delay_ms {
+        s = s.with_settle_delay_ms(ms);
     }
     if let Some(auto_hide) = cli.auto_hide {
         s = s.with_auto_hide(auto_hide);
@@ -927,7 +1141,9 @@ fn build_blank_baseline(width: u32, height: u32) -> anyhow::Result<FixtureFrame>
 }
 
 fn run_self_test_render(cli: &Cli, out_path: &std::path::Path) -> anyhow::Result<()> {
-    use kotoba::domain::subtitle::{DialogueText, OriginalText, SpeakerName};
+    use kotoba::domain::subtitle::{
+        DialogueText, OriginalText, SpeakerName, TranslatedLine, Translations,
+    };
 
     let font_path = cli
         .font
@@ -935,13 +1151,45 @@ fn run_self_test_render(cli: &Cli, out_path: &std::path::Path) -> anyhow::Result
         .unwrap_or_else(|| PathBuf::from(DEFAULT_FONT_MACOS));
     let renderer = BandRenderer::load(&font_path)?;
 
-    let dialogue = DialogueText::new(
-        "You should be aware that being that naive does not pay off in actual battle, Juna.",
-    )
-    .map_err(|e| anyhow::anyhow!("canned dialogue: {e}"))?;
+    // `--language en,ru` renders one canned line per configured language, so
+    // the multi-language band is checkable without a key or a screen.
+    let targets = match cli.language.as_deref() {
+        Some(raw) => TargetLanguages::parse(raw)?,
+        None => TargetLanguages::parse("en")?,
+    };
+    let canned = |code: &str| -> &'static str {
+        match code {
+            "ja" => "そのような甘えが、実戦では通用しないことを重々承知でしょう。",
+            "ru" => "Тебе стоит понимать, что подобная наивность не поможет в настоящем бою.",
+            "pt" | "pt-br" => {
+                "Você devia saber que tamanha ingenuidade não ajuda numa batalha de verdade."
+            }
+            "es" => "Deberías saber que tanta ingenuidad no sirve en una batalla real.",
+            _ => "You should be aware that being that naive does not pay off in actual battle.",
+        }
+    };
+    let canned_speaker = |code: &str| -> &'static str {
+        match code {
+            "ru" => "Клэр",
+            "ja" => "クレア",
+            _ => "Claire",
+        }
+    };
+    let mut lines = Vec::new();
+    for code in std::iter::once(targets.primary()).chain(targets.additional()) {
+        lines.push(
+            TranslatedLine::new(
+                code.clone(),
+                DialogueText::new(canned(code.as_str()))
+                    .map_err(|e| anyhow::anyhow!("canned dialogue: {e}"))?,
+            )
+            .with_speaker(SpeakerName::new(canned_speaker(code.as_str())).ok()),
+        );
+    }
+    let translations =
+        Translations::new(lines).map_err(|e| anyhow::anyhow!("canned translations: {e}"))?;
     let subtitle = Subtitle::builder()
-        .speaker(SpeakerName::new("Claire").map_err(|e| anyhow::anyhow!("canned speaker: {e}"))?)
-        .dialogue(dialogue)
+        .translations(translations)
         .original(
             OriginalText::new(
                 "そのような甘えが、実戦では通用しないことをユウナさんも重々承知でしょう。",
@@ -952,7 +1200,7 @@ fn run_self_test_render(cli: &Cli, out_path: &std::path::Path) -> anyhow::Result
 
     let full = subtitle.dialogue().as_str().chars().count();
     let revealed = RevealProgress::new(cli.at_reveal.unwrap_or(full).min(full));
-    let show_original = cli.show_original.unwrap_or(true);
+    let show_original = cli.show_original.unwrap_or(false);
 
     let frame = renderer.render(1920, 378, &subtitle, revealed, show_original)?;
     let img = image::RgbaImage::from_raw(frame.width(), frame.height(), frame.rgba().to_vec())
@@ -1009,7 +1257,7 @@ async fn translate_and_print(
     game: Option<&GameContext>,
 ) -> anyhow::Result<()> {
     match translator
-        .translate(shot.png_bytes(), settings.target_language(), game)
+        .translate(shot.png_bytes(), &settings.target_languages(), game)
         .await
     {
         Ok(t) => {
@@ -1056,7 +1304,7 @@ async fn run_text_mode_interactive(
             }
         };
         match translator
-            .translate(shot.png_bytes(), settings.target_language(), None)
+            .translate(shot.png_bytes(), &settings.target_languages(), None)
             .await
         {
             Ok(t) => print_dialogue_lines(&t),

@@ -1,7 +1,7 @@
 use crate::domain::error::DomainError;
 use crate::domain::glossary::{Glossary, GlossaryEntry};
 use crate::domain::hotkey::HotkeyCombo;
-use crate::domain::language::LanguageCode;
+use crate::domain::language::{LanguageCode, TargetLanguages};
 use crate::domain::monitor::MonitorSelection;
 use crate::domain::provider::{BaseUrl, ProviderConfig, ProviderKind};
 use crate::domain::settings::{ModelName, Settings};
@@ -27,7 +27,7 @@ impl DraftField {
             Self::ToggleWatchHotkey => "Toggle-watch hotkey",
             Self::DismissHotkey => "Dismiss hotkey",
             Self::CycleSpeedHotkey => "Cycle-speed hotkey",
-            Self::TargetLanguage => "Target language",
+            Self::TargetLanguage => "Target language(s)",
             Self::SourceLanguage => "Source language",
             Self::BaseUrl => "Base URL",
             Self::Model => "Model",
@@ -71,7 +71,10 @@ impl DraftSettings {
             toggle_watch_hotkey: s.toggle_watch_hotkey().to_string(),
             dismiss_hotkey: s.dismiss_hotkey().to_string(),
             cycle_speed_hotkey: s.cycle_speed_hotkey().to_string(),
-            target_language: s.target_language().as_str().to_owned(),
+            target_language: std::iter::once(s.target_language().as_str())
+                .chain(s.additional_languages().iter().map(LanguageCode::as_str))
+                .collect::<Vec<_>>()
+                .join(","),
             source_language: s.source_language().as_str().to_owned(),
             provider: s.provider().kind(),
             base_url: s.provider().base_url().as_str().to_owned(),
@@ -107,7 +110,7 @@ impl DraftSettings {
             .map_err(|e| DraftError::Field(DraftField::DismissHotkey, e))?;
         let cycle_speed = HotkeyCombo::parse(&self.cycle_speed_hotkey)
             .map_err(|e| DraftError::Field(DraftField::CycleSpeedHotkey, e))?;
-        let target = LanguageCode::new(&self.target_language)
+        let targets = TargetLanguages::parse(&self.target_language)
             .map_err(|e| DraftError::Field(DraftField::TargetLanguage, e))?;
         let source = LanguageCode::new(&self.source_language)
             .map_err(|e| DraftError::Field(DraftField::SourceLanguage, e))?;
@@ -124,7 +127,8 @@ impl DraftSettings {
             .toggle_watch_hotkey(toggle_watch)
             .dismiss_hotkey(dismiss)
             .cycle_speed_hotkey(cycle_speed)
-            .target_language(target)
+            .target_language(targets.primary().clone())
+            .additional_languages(targets.additional().to_vec())
             .source_language(source)
             .provider(
                 ProviderConfig::builder()
@@ -157,7 +161,7 @@ impl DraftSettings {
             DraftField::CycleSpeedHotkey => HotkeyCombo::parse(&self.cycle_speed_hotkey)
                 .err()
                 .map(|e| format!("{e}")),
-            DraftField::TargetLanguage => LanguageCode::new(&self.target_language)
+            DraftField::TargetLanguage => TargetLanguages::parse(&self.target_language)
                 .err()
                 .map(|e| format!("{e}")),
             DraftField::SourceLanguage => LanguageCode::new(&self.source_language)
@@ -260,6 +264,8 @@ mod tests {
             .target_language(LanguageCode::english())
             .provider(ProviderConfig::default_for(ProviderKind::OpenAi))
             .reveal_speed(TypewriterSpeed::Fast)
+            // Non-default, so the round-trip genuinely proves it is carried.
+            .show_original(true)
             .watch_interval_ms(750)
             .build()
     }

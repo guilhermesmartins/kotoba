@@ -62,6 +62,12 @@ struct WinitOverlayVisible {
 
 #[async_trait]
 impl OverlayHidden for WinitOverlayHidden {
+    fn duplicate(&self) -> Box<dyn OverlayHidden> {
+        Box::new(WinitOverlayHidden {
+            proxy: self.proxy.clone(),
+        })
+    }
+
     async fn show(
         self: Box<Self>,
         frame: OverlayFrame,
@@ -77,6 +83,12 @@ impl OverlayHidden for WinitOverlayHidden {
 
 #[async_trait]
 impl OverlayVisible for WinitOverlayVisible {
+    fn duplicate(&self) -> Box<dyn OverlayVisible> {
+        Box::new(WinitOverlayVisible {
+            proxy: self.proxy.clone(),
+        })
+    }
+
     async fn update(&mut self, frame: OverlayFrame) -> Result<(), OverlayError> {
         let (tx, rx) = oneshot::channel();
         self.proxy

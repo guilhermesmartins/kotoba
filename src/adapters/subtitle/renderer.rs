@@ -18,6 +18,9 @@ const DIALOGUE_MAX_PX: f32 = 46.0;
 const DIALOGUE_MIN_PX: f32 = 22.0;
 const DIALOGUE_MAX_HEIGHT_RATIO: f32 = 0.5;
 const SPEAKER_SCALE: f32 = 1.35;
+/// The other languages' rendering of the same name, small enough to read as
+/// an aside rather than a second speaker.
+const SPEAKER_ALT_SCALE: f32 = 0.6;
 const ORIGINAL_SCALE: f32 = 0.7;
 const BLOCK_GAP: f32 = 8.0;
 const TOP_PAD_RATIO: f32 = 0.04;
@@ -58,14 +61,39 @@ impl SubtitleRenderer for BandRenderer {
         let margin_x = (vw * MARGIN_X_RATIO) as i32;
         let wrap_width = vw * WRAP_WIDTH_RATIO;
 
+        // Every target language shares the dialogue height budget, so a
+        // second or third line shrinks the type rather than overflowing the
+        // band. The primary line sets the scale the others follow.
+        let translation_count = subtitle.translations().count();
+        let per_line_budget =
+            (vh * DIALOGUE_MAX_HEIGHT_RATIO) / (translation_count.max(1) as f32);
+
         let (dialogue_scale, dialogue_lines, dialogue_h) = fit(
             &self.font,
             subtitle.dialogue().as_str(),
             wrap_width,
-            vh * DIALOGUE_MAX_HEIGHT_RATIO,
+            per_line_budget,
             DIALOGUE_MIN_PX,
             DIALOGUE_MAX_PX,
         );
+
+        // Secondary languages reuse the primary's scale so the stack reads as
+        // one block; only their wrapping is recomputed.
+        let secondary: Vec<(Vec<String>, f32)> = subtitle
+            .translations()
+            .iter()
+            .skip(1)
+            .map(|line| {
+                let wrapped = wrap(&self.font, dialogue_scale, line.text().as_str(), wrap_width);
+                let (_, line_h) = line_metrics(&self.font, dialogue_scale, "Hg");
+                let h = line_h * wrapped.len() as f32;
+                (wrapped, h)
+            })
+            .collect();
+        let secondary_h: f32 = secondary
+            .iter()
+            .map(|(_, h)| h + BLOCK_GAP)
+            .sum();
 
         let speaker_scale = PxScale::from(dialogue_scale.y * SPEAKER_SCALE);
         let speaker_h = subtitle
@@ -87,7 +115,7 @@ impl SubtitleRenderer for BandRenderer {
             line_h * original_lines.len() as f32
         };
 
-        let mut content_h = dialogue_h;
+        let mut content_h = dialogue_h + secondary_h;
         if speaker_h > 0.0 {
             content_h += speaker_h + BLOCK_GAP;
         }
@@ -123,6 +151,31 @@ impl SubtitleRenderer for BandRenderer {
                 speaker.as_str(),
                 TEXT_COLOR,
             );
+            // The same character in the other target languages, smaller and
+            // in parentheses beside the lead name: "Vasily (Василы)".
+            let alternates: Vec<&str> = subtitle
+                .speaker_names()
+                .into_iter()
+                .skip(1)
+                .map(|n| n.as_str())
+                .collect();
+            if !alternates.is_empty() {
+                let alt_scale = PxScale::from(speaker_scale.y * SPEAKER_ALT_SCALE);
+                let alt = format!(" ({})", alternates.join(", "));
+                let (lead_w, _) = line_metrics(&self.font, speaker_scale, speaker.as_str());
+                let (_, alt_h) = line_metrics(&self.font, alt_scale, "Hg");
+                // Sit on the lead name's baseline rather than its top edge.
+                let alt_y = cursor_y + (speaker_h - alt_h).max(0.0) as i32;
+                draw_text_outlined(
+                    &mut canvas,
+                    &self.font,
+                    alt_scale,
+                    margin_x + lead_w as i32,
+                    alt_y,
+                    &alt,
+                    ORIGINAL_COLOR,
+                );
+            }
             cursor_y += (speaker_h + BLOCK_GAP) as i32;
         }
 
@@ -136,6 +189,21 @@ impl SubtitleRenderer for BandRenderer {
             TEXT_COLOR,
             Some(revealed.get()),
         );
+
+        // Secondary languages draw in full — the typewriter only paces the
+        // primary line.
+        for (lines, _) in &secondary {
+            cursor_y = draw_block_revealed(
+                &mut canvas,
+                &self.font,
+                dialogue_scale,
+                lines,
+                margin_x,
+                cursor_y + BLOCK_GAP as i32,
+                TEXT_COLOR,
+                None,
+            );
+        }
 
         if !original_lines.is_empty() {
             draw_block_revealed(

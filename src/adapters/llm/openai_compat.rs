@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures::StreamExt;
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -9,6 +8,7 @@ use serde_json::json;
 
 use crate::adapters::llm::dialogue_streamer::DialogueStreamer;
 use crate::adapters::llm::schema;
+use crate::adapters::llm::upload_image::UploadImage;
 use crate::adapters::llm::wire::WireDialogue;
 use crate::domain::dialogue::DialogueTranslation;
 use crate::domain::game_context::GameContext;
@@ -19,6 +19,14 @@ use crate::domain::settings::ModelName;
 use crate::ports::dialogue_translator::{
     DialogueTranslator, PartialDialogueCallback, TranslateError,
 };
+
+fn codes_for_log(targets: &[LanguageCode]) -> String {
+    targets
+        .iter()
+        .map(LanguageCode::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// One HTTP adapter serves every OpenAI-compatible provider (OpenAI,
 /// OpenRouter, local proxies): same `/chat/completions` wire shape, only the
@@ -75,13 +83,15 @@ impl OpenAiCompatible {
         &self.model
     }
 
-    fn system_prompt(&self, target: &LanguageCode, game: Option<&GameContext>) -> String {
-        let base = schema::system_prompt(target.as_str());
+    fn system_prompt(&self, targets: &[LanguageCode], game: Option<&GameContext>) -> String {
+        let codes: Vec<&str> = targets.iter().map(LanguageCode::as_str).collect();
+        let primary = codes.first().copied().unwrap_or("en");
+        let base = schema::system_prompt(&codes);
         let game_part = game.map(schema::game_preamble).unwrap_or_default();
         let glossary_part = match self.glossary.as_ref() {
             Some(g) => {
                 let guard = g.read();
-                schema::glossary_preamble(&guard, target.as_str())
+                schema::glossary_preamble(&guard, primary)
             }
             None => String::new(),
         };
@@ -90,19 +100,19 @@ impl OpenAiCompatible {
 
     fn build_body(
         &self,
-        png_bytes: &[u8],
-        target: &LanguageCode,
+        image: &UploadImage,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
         stream: bool,
     ) -> serde_json::Value {
-        let data_url = format!("data:image/png;base64,{}", B64.encode(png_bytes));
+        let data_url = image.data_url();
         json!({
             "model": self.model.as_str(),
             "stream": stream,
             "messages": [
                 {
                     "role": "system",
-                    "content": self.system_prompt(target, game)
+                    "content": self.system_prompt(targets, game)
                 },
                 {
                     "role": "user",
@@ -142,18 +152,20 @@ impl DialogueTranslator for OpenAiCompatible {
     async fn translate(
         &self,
         png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
     ) -> Result<DialogueTranslation, TranslateError> {
+        let image = UploadImage::from_png(png_bytes);
         tracing::info!(
             target: "kotoba::llm",
             model = %self.model.as_str(),
             endpoint = %self.endpoint,
-            lang = target.as_str(),
-            bytes = png_bytes.len(),
+            lang = %codes_for_log(targets),
+            captured_bytes = png_bytes.len(),
+            bytes = image.bytes.len(),
             "POST chat.completions (non-streaming)"
         );
-        let body = self.build_body(png_bytes, target, game, false);
+        let body = self.build_body(&image, targets, game, false);
         let resp = self
             .request(&body)
             .send()
@@ -183,25 +195,27 @@ impl DialogueTranslator for OpenAiCompatible {
 
         let wire: WireDialogue = serde_json::from_str(&content)
             .map_err(|e| TranslateError::Decode(format!("decode dialogue JSON: {e}")))?;
-        Ok(wire.into_domain())
+        Ok(wire.into_domain(targets))
     }
 
     async fn translate_streaming(
         &self,
         png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
         on_partial: PartialDialogueCallback,
     ) -> Result<DialogueTranslation, TranslateError> {
+        let image = UploadImage::from_png(png_bytes);
         tracing::info!(
             target: "kotoba::llm",
             model = %self.model.as_str(),
             endpoint = %self.endpoint,
-            lang = target.as_str(),
-            bytes = png_bytes.len(),
+            lang = %codes_for_log(targets),
+            captured_bytes = png_bytes.len(),
+            bytes = image.bytes.len(),
             "POST chat.completions (streaming)"
         );
-        let body = self.build_body(png_bytes, target, game, true);
+        let body = self.build_body(&image, targets, game, true);
         let resp = self
             .request(&body)
             .header("accept", "text/event-stream")
@@ -265,7 +279,7 @@ impl DialogueTranslator for OpenAiCompatible {
             tracing::error!(target: "kotoba::llm", error = %e, preview = %preview, "failed to decode final dialogue JSON");
             TranslateError::Decode(format!("decode dialogue JSON: {e}"))
         })?;
-        Ok(wire.into_domain())
+        Ok(wire.into_domain(targets))
     }
 }
 
@@ -338,9 +352,21 @@ mod tests {
 
     #[test]
     fn prompt_has_no_glossary_or_game_when_unset() {
-        let prompt = fixture().system_prompt(&LanguageCode::english(), None);
+        let prompt = fixture().system_prompt(&[LanguageCode::english()], None);
         assert!(!prompt.contains("personal glossary"));
         assert!(!prompt.contains("You are translating the game"));
+    }
+
+    #[test]
+    fn prompt_lists_every_target_language_in_order() {
+        let targets = vec![
+            LanguageCode::new("ru").unwrap(),
+            LanguageCode::new("en").unwrap(),
+        ];
+        let prompt = fixture().system_prompt(&targets, None);
+        assert!(prompt.contains("ru, en"), "prompt was: {prompt}");
+        // The speaker is named per language now, not once for the primary.
+        assert!(prompt.contains("EVERY translations entry's `speaker`"));
     }
 
     #[test]
@@ -350,7 +376,7 @@ mod tests {
             Some(WindowTitle::new("Trails into Reverie").unwrap()),
         )
         .unwrap();
-        let prompt = fixture().system_prompt(&LanguageCode::english(), Some(&game));
+        let prompt = fixture().system_prompt(&[LanguageCode::english()], Some(&game));
         assert!(prompt.contains("Trails into Reverie"));
         assert!(prompt.contains("ed85.exe"));
     }
@@ -361,7 +387,7 @@ mod tests {
             GlossaryEntry::new("ナルト", "Naruto", Some("main char")).unwrap(),
         ]);
         let adapter = fixture().with_glossary(Arc::new(RwLock::new(g)));
-        let prompt = adapter.system_prompt(&LanguageCode::english(), None);
+        let prompt = adapter.system_prompt(&[LanguageCode::english()], None);
         assert!(prompt.contains("Naruto"));
         assert!(prompt.contains("personal glossary"));
     }
@@ -370,11 +396,11 @@ mod tests {
     fn glossary_reload_via_rwlock_is_visible_to_next_prompt() {
         let g = Arc::new(RwLock::new(Glossary::default()));
         let adapter = fixture().with_glossary(Arc::clone(&g));
-        let p1 = adapter.system_prompt(&LanguageCode::english(), None);
+        let p1 = adapter.system_prompt(&[LanguageCode::english()], None);
         assert!(!p1.contains("personal glossary"));
         g.write()
             .push(GlossaryEntry::new("ナルト", "Naruto", None).unwrap());
-        let p2 = adapter.system_prompt(&LanguageCode::english(), None);
+        let p2 = adapter.system_prompt(&[LanguageCode::english()], None);
         assert!(p2.contains("Naruto"));
     }
 }

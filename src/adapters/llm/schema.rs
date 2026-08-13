@@ -16,24 +16,40 @@ pub fn dialogue_schema() -> Value {
                 "type": "string",
                 "description": "Lowercase BCP-47 code of the dialogue language (e.g. \"ja\"). Empty string if no dialogue."
             },
-            "speaker": {
-                "type": "string",
-                "description": "Name of the character speaking the line, if visibly attributed, rendered in the target language. Empty string if none."
-            },
             "original_text": {
                 "type": "string",
                 "description": "The dialogue text exactly as written on screen. Empty string if no dialogue."
             },
-            "translation": {
-                "type": "string",
-                "description": "The dialogue translated into the target language. Empty string if no dialogue."
+            "translations": {
+                "type": "array",
+                "description": "One entry per requested target language, in the order they were requested. Empty array if no dialogue.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "lang": {
+                            "type": "string",
+                            "description": "The BCP-47 code of this entry's language, exactly as requested."
+                        },
+                        "speaker": {
+                            "type": "string",
+                            "description": "The speaking character's name written in THIS entry's language — translated or transliterated, never left in the source script. Empty string if the line is not attributed to anyone."
+                        },
+                        "text": {
+                            "type": "string",
+                            "description": "The dialogue translated into that language."
+                        }
+                    },
+                    "required": ["lang", "speaker", "text"]
+                }
             }
         },
-        "required": ["has_dialogue", "detected_source_lang", "speaker", "original_text", "translation"]
+        "required": ["has_dialogue", "detected_source_lang", "original_text", "translations"]
     })
 }
 
-pub fn system_prompt(target: &str) -> String {
+pub fn system_prompt(targets: &[&str]) -> String {
+    let list = targets.join(", ");
     format!(
         "You are a live subtitle translator for games, anime, and movies. \
 Look at the frame and find the MAIN dialogue or subtitle text — the line a \
@@ -42,16 +58,21 @@ a subtitle strip at the bottom of the picture. \
 IGNORE HUD elements, menus, button prompts, item lists, health bars, \
 timestamps, stream-chat overlays, watermarks, and decorative text. \
 If a speaker name is visibly attributed to the line (a name tag on the \
-dialogue box), report it in `speaker` rendered in {target} (translate or \
-romanize it); otherwise set `speaker` to an empty string. \
+dialogue box), report it in EVERY translations entry's `speaker`, each \
+written in that entry's own language — translate or transliterate it, and \
+never leave it in the source script. A generic tag like \"少年\" becomes \
+\"Boy\" in en and \"Мальчик\" in ru. If the line is not attributed to anyone, \
+set every `speaker` to an empty string. \
 Report the dialogue exactly as written in `original_text`, preserving line \
 breaks inside it as the literal two-character sequence `\\n`. \
-Translate the dialogue into {target} in `translation`, natural and concise \
-like professional subtitles, preserving the same line-break convention. \
+Translate the dialogue into EACH of these languages: {list}. Emit one \
+`translations` entry per language, in exactly that order, with `lang` set to \
+the code as given here. Each translation must be natural and concise like \
+professional subtitles, preserving the same line-break convention. \
 Report the language of the dialogue in `detected_source_lang` as a lowercase \
 BCP-47 code such as \"ja\". \
-If no dialogue or subtitle text is visible, set `has_dialogue` to false and \
-every string field to an empty string."
+If no dialogue or subtitle text is visible, set `has_dialogue` to false, \
+`translations` to an empty array, and every string field to an empty string."
     )
 }
 
@@ -104,33 +125,42 @@ mod tests {
 
     #[test]
     fn prompt_targets_the_requested_language() {
-        let p = system_prompt("en");
-        assert!(p.contains("into en"));
+        let p = system_prompt(&["en"]);
+        assert!(p.contains("languages: en"));
+    }
+
+    #[test]
+    fn prompt_lists_several_languages_in_order() {
+        let p = system_prompt(&["ru", "en", "pt"]);
+        assert!(p.contains("languages: ru, en, pt"));
     }
 
     #[test]
     fn prompt_ignores_hud_and_menus() {
-        let p = system_prompt("en");
+        let p = system_prompt(&["en"]);
         assert!(p.contains("IGNORE HUD"));
         assert!(p.contains("menus"));
     }
 
     #[test]
     fn prompt_requests_speaker_attribution() {
-        let p = system_prompt("en");
+        let p = system_prompt(&["en"]);
         assert!(p.contains("`speaker`"));
         assert!(p.contains("name tag"));
+        // The name must not survive in the source script.
+        assert!(p.contains("never leave it in the source script"));
+        assert!(p.contains("entry's own language"));
     }
 
     #[test]
     fn prompt_preserves_line_breaks() {
-        let p = system_prompt("en");
+        let p = system_prompt(&["en"]);
         assert!(p.contains("\\n"));
     }
 
     #[test]
     fn prompt_defines_the_no_dialogue_case() {
-        let p = system_prompt("en");
+        let p = system_prompt(&["en"]);
         assert!(p.contains("`has_dialogue` to false"));
     }
 
@@ -141,13 +171,24 @@ mod tests {
         for field in [
             "has_dialogue",
             "detected_source_lang",
-            "speaker",
             "original_text",
-            "translation",
+            "translations",
         ] {
             assert!(required.iter().any(|v| v == field), "missing {field}");
         }
         assert_eq!(s["additionalProperties"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn translations_is_a_strict_array_of_lang_and_text() {
+        let s = dialogue_schema();
+        let items = &s["properties"]["translations"]["items"];
+        assert_eq!(s["properties"]["translations"]["type"], "array");
+        assert_eq!(items["additionalProperties"], serde_json::Value::Bool(false));
+        let required = items["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "lang"));
+        assert!(required.iter().any(|v| v == "speaker"));
+        assert!(required.iter().any(|v| v == "text"));
     }
 
     #[test]

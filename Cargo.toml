@@ -16,8 +16,9 @@ directories = "6.0.0"
 eframe = { version = "0.34", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
 egui = { version = "0.34", optional = true }
 futures = "0.3.32"
+genanki-rs = "0.4.0"
 global-hotkey = "0.8.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 image_hasher = "3.1.1"
 imageproc = "0.27.0"
 ndarray = { version = "0.17.2", optional = true }

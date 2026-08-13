@@ -6,7 +6,10 @@
 use std::path::Path;
 
 use kotoba::adapters::subtitle::BandRenderer;
-use kotoba::domain::subtitle::{DialogueText, OriginalText, SpeakerName, Subtitle};
+use kotoba::domain::language::LanguageCode;
+use kotoba::domain::subtitle::{
+    DialogueText, OriginalText, Subtitle, TranslatedLine, Translations,
+};
 use kotoba::domain::typewriter::RevealProgress;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
 
@@ -19,13 +22,10 @@ fn main() {
     let renderer = BandRenderer::load(Path::new(SYSTEM_FONT)).expect("font");
 
     let subtitle = Subtitle::builder()
-        .speaker(SpeakerName::new("Claire").unwrap())
-        .dialogue(
-            DialogueText::new(
+        .translations(Translations::single(TranslatedLine::new(LanguageCode::english(), DialogueText::new(
                 "You should be aware that being that naive does not pay off in actual battle, Juna.",
             )
-            .unwrap(),
-        )
+            .unwrap(),)))
         .original(
             OriginalText::new(
                 "そのような甘えが、実戦では通用しないことをユウナさんも重々承知でしょう。",

@@ -44,6 +44,10 @@ pub enum DomainError {
     EmptyDialogueText,
     #[error("original text must not be empty")]
     EmptyOriginalText,
+    #[error("a subtitle must carry at least one translation")]
+    EmptyTranslations,
+    #[error("at least one target language is required")]
+    EmptyTargetLanguages,
 
     #[error("base URL must not be empty")]
     EmptyBaseUrl,
@@ -62,6 +66,13 @@ pub enum DomainError {
     EmptyWindowTitle,
     #[error("game context must have a process name or a window title")]
     GameContextEmpty,
+
+    #[error("deck name must not be empty")]
+    EmptyDeckName,
+    #[error("a card direction needs two different languages (got {0:?} on both sides)")]
+    SameLanguageCardDirection(String),
+    #[error("audio clip bytes must not be empty")]
+    EmptyAudioClip,
 
     #[error("glossary entry source must not be empty")]
     EmptyGlossarySource,

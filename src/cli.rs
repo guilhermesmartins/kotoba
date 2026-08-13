@@ -26,7 +26,9 @@ pub struct Cli {
     #[arg(long, env = "KOTOBA_MODEL")]
     pub model: Option<String>,
 
-    /// Override the target language code (default: en).
+    /// Override the target language code, or a comma-separated list for
+    /// several at once (default: en). The first language leads the band and
+    /// is the one the typewriter reveals: `--language en,ru`.
     #[arg(long, env = "KOTOBA_LANGUAGE")]
     pub language: Option<String>,
 
@@ -40,8 +42,9 @@ pub struct Cli {
     #[arg(long, env = "KOTOBA_REVEAL_SPEED")]
     pub reveal_speed: Option<String>,
 
-    /// Show the original-language line under the translation (default: true).
-    /// Pass `--show-original=false` to hide it.
+    /// Show the original-language line under the translation (default:
+    /// false). The source text is still on screen behind the band, so this is
+    /// usually duplication; pass `--show-original=true` when it is not.
     #[arg(long, env = "KOTOBA_SHOW_ORIGINAL")]
     pub show_original: Option<bool>,
 
@@ -53,6 +56,17 @@ pub struct Cli {
     /// Watch polling interval in milliseconds (default: 500).
     #[arg(long, env = "KOTOBA_WATCH_INTERVAL_MS")]
     pub watch_interval_ms: Option<u64>,
+
+    /// How long the subtitle stays up after the text leaves the screen, in
+    /// milliseconds (default: 2000). Rounded up to whole poll intervals.
+    #[arg(long, env = "KOTOBA_HIDE_DELAY_MS")]
+    pub hide_delay_ms: Option<u64>,
+
+    /// How long the on-screen text must hold still before it is translated,
+    /// in milliseconds (default: 500). Raising it spends fewer API calls on
+    /// animated scenes; 0 translates the moment the text changes.
+    #[arg(long, env = "KOTOBA_SETTLE_DELAY_MS")]
+    pub settle_delay_ms: Option<u64>,
 
     /// Hide the subtitle automatically when the dialogue leaves the screen
     /// (default: true). Pass `--auto-hide=false` to keep it until the next
@@ -101,6 +115,20 @@ pub struct Cli {
     /// Requires the `settings-ui` build feature.
     #[arg(long, default_value_t = false)]
     pub settings_ui: bool,
+
+    /// AI-revise the session transcript in place: ask the translation model
+    /// which lines are actual dialogue and drop menu text, control hints, and
+    /// ability names. Prints what was dropped, then exits. The export UI has
+    /// the same revision as a button (which only unticks, never deletes).
+    #[arg(long, default_value_t = false)]
+    pub revise_transcript: bool,
+
+    /// Review this session's translated lines and export them to Anki as
+    /// flashcards (with optional generated audio) instead of running the
+    /// overlay. Needs Anki open with the AnkiConnect add-on. Requires the
+    /// `settings-ui` build feature.
+    #[arg(long, default_value_t = false)]
+    pub anki_export: bool,
 
     /// Read an API key from stdin and store it in the OS keychain for the
     /// selected provider (see --provider), then exit. Headless equivalent of

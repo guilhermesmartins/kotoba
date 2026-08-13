@@ -1,5 +1,9 @@
+pub mod build_anki_cards;
 pub mod cycle_speed;
 pub mod dismiss;
+pub mod export_anki;
+pub mod record_transcript;
 pub mod reveal_subtitle;
+pub mod revise_transcript;
 pub mod translate_dialogue;
 pub mod watch;

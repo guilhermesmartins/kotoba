@@ -1,6 +1,8 @@
+mod dialogue_judge;
 mod dialogue_streamer;
 mod openai_compat;
 mod schema;
+mod upload_image;
 mod wire;
 
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use crate::domain::glossary::Glossary;
 use crate::domain::provider::{ApiKey, ProviderConfig, ProviderKind};
 use crate::ports::dialogue_translator::TranslateError;
 
+pub use dialogue_judge::OpenAiCompatJudge;
 pub use dialogue_streamer::DialogueStreamer;
 pub use openai_compat::OpenAiCompatible;
 pub use schema::{game_preamble, glossary_preamble, system_prompt};

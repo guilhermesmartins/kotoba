@@ -115,6 +115,10 @@ impl Typewriter {
         self.speed
     }
 
+    pub fn is_finalized(&self) -> bool {
+        self.finalized
+    }
+
     pub fn is_complete(&self) -> bool {
         self.finalized && self.revealed == self.target_chars
     }

@@ -35,12 +35,22 @@ pub struct Settings {
     dismiss_hotkey: HotkeyCombo,
     cycle_speed_hotkey: HotkeyCombo,
     target_language: LanguageCode,
+    /// Extra languages rendered under the primary one. Modelled as a tail
+    /// rather than a list-with-a-first so "at least one target language" is
+    /// structural rather than validated.
+    #[builder(default)]
+    additional_languages: Vec<LanguageCode>,
     #[builder(default = LanguageCode::japanese())]
     source_language: LanguageCode,
     provider: ProviderConfig,
     #[builder(default = TypewriterSpeed::Normal)]
     reveal_speed: TypewriterSpeed,
-    #[builder(default = true)]
+    /// kotoba reads the original line *off the screen*, so it is already
+    /// visible behind the band — repeating it is duplication, not context.
+    /// Off by default; `--show-original` brings it back for cases where the
+    /// source text vanishes (hard subs, fast cuts) or you want to check what
+    /// the model actually read.
+    #[builder(default = false)]
     show_original: bool,
     #[builder(default = true)]
     watch_on_start: bool,
@@ -48,6 +58,16 @@ pub struct Settings {
     auto_hide: bool,
     #[builder(default = 500)]
     watch_interval_ms: u64,
+    /// How long the band stays up after the dialogue leaves the screen.
+    /// Long enough to survive a pause between lines, short enough that a
+    /// stale subtitle does not sit over gameplay.
+    #[builder(default = 2000)]
+    hide_delay_ms: u64,
+    /// How long the on-screen text must hold still before it is worth an API
+    /// call. Filters the OCR jitter of animated scenes, which otherwise fires
+    /// a request per tick that the next tick cancels.
+    #[builder(default = 500)]
+    settle_delay_ms: u64,
     #[builder(default = true)]
     game_context_enabled: bool,
     #[builder(default = true)]
@@ -73,6 +93,15 @@ impl Settings {
     pub fn target_language(&self) -> &LanguageCode {
         &self.target_language
     }
+    pub fn additional_languages(&self) -> &[LanguageCode] {
+        &self.additional_languages
+    }
+    /// Every target language, primary first — the order the band stacks them.
+    pub fn target_languages(&self) -> Vec<LanguageCode> {
+        std::iter::once(self.target_language.clone())
+            .chain(self.additional_languages.iter().cloned())
+            .collect()
+    }
     pub fn source_language(&self) -> &LanguageCode {
         &self.source_language
     }
@@ -93,6 +122,12 @@ impl Settings {
     }
     pub fn watch_interval_ms(&self) -> u64 {
         self.watch_interval_ms
+    }
+    pub fn hide_delay_ms(&self) -> u64 {
+        self.hide_delay_ms
+    }
+    pub fn settle_delay_ms(&self) -> u64 {
+        self.settle_delay_ms
     }
     pub fn game_context_enabled(&self) -> bool {
         self.game_context_enabled
@@ -142,6 +177,20 @@ impl Settings {
         }
     }
 
+    /// Replace the whole target list at once. The head becomes the primary
+    /// language, so the caller cannot leave the settings with none.
+    pub fn with_target_languages(
+        self,
+        primary: LanguageCode,
+        additional: Vec<LanguageCode>,
+    ) -> Self {
+        Self {
+            target_language: primary,
+            additional_languages: additional,
+            ..self
+        }
+    }
+
     pub fn with_source_language(self, source_language: LanguageCode) -> Self {
         Self {
             source_language,
@@ -181,6 +230,20 @@ impl Settings {
     pub fn with_watch_interval_ms(self, watch_interval_ms: u64) -> Self {
         Self {
             watch_interval_ms,
+            ..self
+        }
+    }
+
+    pub fn with_hide_delay_ms(self, hide_delay_ms: u64) -> Self {
+        Self {
+            hide_delay_ms,
+            ..self
+        }
+    }
+
+    pub fn with_settle_delay_ms(self, settle_delay_ms: u64) -> Self {
+        Self {
+            settle_delay_ms,
             ..self
         }
     }
@@ -251,10 +314,13 @@ mod tests {
         assert_eq!(s.target_language().as_str(), "en");
         assert_eq!(s.source_language().as_str(), "ja");
         assert_eq!(s.reveal_speed(), TypewriterSpeed::Normal);
-        assert!(s.show_original());
+        // The source text is already on screen behind the band.
+        assert!(!s.show_original());
         assert!(s.watch_on_start());
         assert!(s.auto_hide());
         assert_eq!(s.watch_interval_ms(), 500);
+        assert_eq!(s.hide_delay_ms(), 2000);
+        assert_eq!(s.settle_delay_ms(), 500);
         assert!(s.game_context_enabled());
         assert!(s.glossary_enabled());
         assert_eq!(s.glossary_path(), None);
@@ -310,9 +376,9 @@ mod tests {
     #[test]
     fn with_show_original_toggles() {
         let s = fixture();
-        let s2 = s.clone().with_show_original(false);
-        assert!(s.show_original());
-        assert!(!s2.show_original());
+        let s2 = s.clone().with_show_original(true);
+        assert!(!s.show_original());
+        assert!(s2.show_original());
     }
 
     #[test]

@@ -21,6 +21,7 @@ struct State {
     response: Option<Result<DialogueTranslation, TranslateError>>,
     call_count: usize,
     last_target: Option<String>,
+    last_targets: Vec<String>,
     last_game_process: Option<String>,
     last_game_title: Option<String>,
 }
@@ -57,6 +58,15 @@ impl FakeDialogueTranslator {
             .call_count
     }
 
+    /// Every language the use case asked for, in order.
+    pub fn last_targets(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("fake translator mutex poisoned")
+            .last_targets
+            .clone()
+    }
+
     pub fn last_target(&self) -> Option<String> {
         self.state
             .lock()
@@ -81,10 +91,11 @@ impl FakeDialogueTranslator {
             .clone()
     }
 
-    fn record_call(&self, target: &LanguageCode, game: Option<&GameContext>) {
+    fn record_call(&self, targets: &[LanguageCode], game: Option<&GameContext>) {
         let mut s = self.state.lock().expect("fake translator mutex poisoned");
         s.call_count += 1;
-        s.last_target = Some(target.as_str().to_owned());
+        s.last_target = targets.first().map(|t| t.as_str().to_owned());
+        s.last_targets = targets.iter().map(|t| t.as_str().to_owned()).collect();
         s.last_game_process = game
             .and_then(|g| g.process())
             .map(|p| p.as_str().to_owned());
@@ -106,10 +117,10 @@ impl DialogueTranslator for FakeDialogueTranslator {
     async fn translate(
         &self,
         _png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
     ) -> Result<DialogueTranslation, TranslateError> {
-        self.record_call(target, game);
+        self.record_call(targets, game);
         let (_, _, response) = self.scripted();
         response
     }
@@ -117,11 +128,11 @@ impl DialogueTranslator for FakeDialogueTranslator {
     async fn translate_streaming(
         &self,
         _png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
         on_partial: PartialDialogueCallback,
     ) -> Result<DialogueTranslation, TranslateError> {
-        self.record_call(target, game);
+        self.record_call(targets, game);
         let (partials, delay_ms, response) = self.scripted();
         for p in &partials {
             on_partial(p);

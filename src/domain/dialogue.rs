@@ -42,7 +42,7 @@ impl DialogueTranslation {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::domain::subtitle::DialogueText;
+    use crate::domain::subtitle::{DialogueText, TranslatedLine, Translations};
 
     #[test]
     fn no_dialogue_has_no_subtitle() {
@@ -56,7 +56,10 @@ mod tests {
     #[test]
     fn dialogue_exposes_subtitle() {
         let sub = Subtitle::builder()
-            .dialogue(DialogueText::new("Hello").unwrap())
+            .translations(Translations::single(TranslatedLine::new(
+                LanguageCode::english(),
+                DialogueText::new("Hello").unwrap(),
+            )))
             .build();
         let t = DialogueTranslation::Dialogue {
             detected_source_lang: None,

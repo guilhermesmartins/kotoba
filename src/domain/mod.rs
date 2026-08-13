@@ -1,3 +1,4 @@
+pub mod anki;
 pub mod dialogue;
 pub mod error;
 pub mod game_context;
@@ -9,6 +10,9 @@ pub mod overlay_frame;
 pub mod provider;
 pub mod screenshot;
 pub mod settings;
+pub mod speech;
 pub mod subtitle;
+pub mod transcript;
+pub mod translation_key;
 pub mod typewriter;
 pub mod usecase;

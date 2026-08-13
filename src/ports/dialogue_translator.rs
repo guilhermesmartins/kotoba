@@ -33,18 +33,18 @@ pub trait DialogueTranslator: Send + Sync {
     async fn translate(
         &self,
         png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
     ) -> Result<DialogueTranslation, TranslateError>;
 
     async fn translate_streaming(
         &self,
         png_bytes: &[u8],
-        target: &LanguageCode,
+        targets: &[LanguageCode],
         game: Option<&GameContext>,
         on_partial: PartialDialogueCallback,
     ) -> Result<DialogueTranslation, TranslateError> {
         let _ = on_partial;
-        self.translate(png_bytes, target, game).await
+        self.translate(png_bytes, targets, game).await
     }
 }
