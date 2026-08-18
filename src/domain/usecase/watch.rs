@@ -95,15 +95,18 @@ struct SettlingLine {
 #[derive(Debug, Default)]
 pub struct WatchState {
     last_ocrd_text: Option<String>,
+    /// The reading last reported as `NewText`. A settled sighting within the
+    /// edit-distance threshold of this is the same line still on screen;
+    /// re-reporting it would cancel the in-flight translation on every poll
+    /// of an animated scene and the subtitle would never appear. Cleared when
+    /// the text vanishes, so the next episode translates fresh.
+    last_reported_text: Option<String>,
     /// Consecutive ticks (blank OCR reads or unchanged-after-blank polls)
     /// observing a screen without text.
     consecutive_blank: usize,
     /// Consecutive readings that agreed with each other — how long the text
     /// has been holding still.
     stable_ticks: usize,
-    /// The text we last spent an API call on, so a line that settles is
-    /// translated once rather than on every tick it stays on screen.
-    last_translated_text: Option<String>,
     /// Whether text has been on screen since the last vanish report — one
     /// `TextVanished` per dialogue episode.
     had_text: bool,
@@ -118,9 +121,9 @@ impl WatchState {
 
     pub fn reset(&mut self) {
         self.last_ocrd_text = None;
+        self.last_reported_text = None;
         self.consecutive_blank = 0;
         self.stable_ticks = 0;
-        self.last_translated_text = None;
         self.had_text = false;
         self.settling = None;
     }
@@ -227,16 +230,6 @@ impl Watch {
         state.had_text = true;
         state.last_ocrd_text = Some(text.clone());
 
-        // Compared against what was last *translated*, not what was last
-        // read: a line that sits on screen for a minute is one API call.
-        let worth_translating = match &state.last_translated_text {
-            None => true,
-            Some(prev) => strsim::levenshtein(prev, &text) > self.config.edit_distance_threshold,
-        };
-        if !worth_translating {
-            state.settling = None;
-            return Ok(WatchOutcome::Unchanged);
-        }
         if state.stable_ticks < self.config.settle_ticks {
             tracing::debug!(
                 target: "kotoba::watch",
@@ -249,13 +242,30 @@ impl Watch {
         }
 
         state.settling = None;
-        state.last_translated_text = Some(text.clone());
+        if self.already_reported(state, &text) {
+            return Ok(WatchOutcome::Unchanged);
+        }
+        state.last_reported_text = Some(text.clone());
         tracing::info!(
             target: "kotoba::watch",
             chars = text.chars().count(),
             "new text detected"
         );
         Ok(WatchOutcome::NewText { text, screenshot })
+    }
+
+    /// Whether this reading is the line already sent for translation. Fuzzy
+    /// on purpose: OCR of the same pixels jitters between near-identical
+    /// variants, and an exact comparison would ping-pong a report per
+    /// variant. A reading the watcher cannot tell apart from the reported
+    /// one is the reported one.
+    fn already_reported(&self, state: &WatchState, text: &str) -> bool {
+        match &state.last_reported_text {
+            None => false,
+            Some(reported) => {
+                strsim::levenshtein(reported, text) <= self.config.edit_distance_threshold
+            }
+        }
     }
 
     /// A poll with no pixel change is the strongest settle evidence there
@@ -278,7 +288,10 @@ impl Watch {
             state.settling = Some(settling);
             return WatchOutcome::Unchanged;
         }
-        state.last_translated_text = Some(settling.text.clone());
+        if self.already_reported(state, &settling.text) {
+            return WatchOutcome::Unchanged;
+        }
+        state.last_reported_text = Some(settling.text.clone());
         tracing::info!(
             target: "kotoba::watch",
             chars = settling.text.chars().count(),
@@ -302,6 +315,7 @@ impl Watch {
         if state.consecutive_blank >= self.config.vanish_ticks {
             state.had_text = false;
             state.consecutive_blank = 0;
+            state.last_reported_text = None;
             tracing::info!(target: "kotoba::watch", "text vanished from screen");
             return WatchOutcome::TextVanished;
         }

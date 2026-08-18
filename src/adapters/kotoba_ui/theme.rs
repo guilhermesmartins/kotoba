@@ -155,6 +155,9 @@ pub fn install(ctx: &egui::Context) {
         let visuals = &mut style.visuals;
         visuals.window_fill = palette::CREAM;
         visuals.panel_fill = palette::CREAM;
+        // Inputs draw on `extreme_bg_color`; pin it so the system light/dark
+        // preference can't flip it under the fixed ink-on-cream palette.
+        visuals.extreme_bg_color = palette::INK;
         visuals.override_text_color = Some(palette::INK);
         visuals.selection.bg_fill = palette::PINK;
         visuals.selection.stroke = Stroke::new(1.0, palette::INK);

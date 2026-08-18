@@ -13,17 +13,18 @@ pub mod glossary_fs;
 pub mod hotkey_global;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod hotkey_wayland;
+#[cfg(feature = "settings-ui")]
+pub mod kotoba_ui;
 #[cfg(target_os = "linux")]
 pub mod linux_session;
 pub mod llm;
+pub mod luma_grid_hasher;
 pub mod monitor_xcap;
 pub mod ocr;
 pub mod overlay_window;
-pub mod phash_hasher;
 pub mod secret_keyring;
 pub mod settings_fs;
 pub mod transcript_fs;
-pub mod translation_cache_lru;
 pub mod tts_openai;
 pub mod settings_ui;
 pub mod subtitle;

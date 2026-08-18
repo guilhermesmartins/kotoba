@@ -1,24 +1,25 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1a1a2e"/>
-      <stop offset="100%" stop-color="#16213e"/>
-    </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ff6b6b"/>
-      <stop offset="100%" stop-color="#ee5a52"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#BFF6F2"/>
+      <stop offset="55%" stop-color="#39C5BB"/>
+      <stop offset="100%" stop-color="#22A8A2"/>
     </linearGradient>
   </defs>
 
-  <rect x="0" y="0" width="1024" height="1024" rx="180" ry="180" fill="url(#bg)"/>
+  <!-- squircle background -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" ry="224" fill="url(#bg)"/>
 
-  <circle cx="512" cy="512" r="340" fill="none" stroke="url(#ring)" stroke-width="36" opacity="0.85"/>
+  <!-- small outline accent star -->
+  <polygon points="150.0,131.0 158.82,152.86 182.34,154.49 164.27,169.64 169.98,192.51 150.0,180.0 130.02,192.51 135.73,169.64 117.66,154.49 141.18,152.86"
+    fill="none" stroke="#FFF7FB" stroke-width="8" stroke-linejoin="round" opacity="0.9"/>
 
-  <text x="512" y="640"
-        font-family="'Hiragino Sans', 'Yu Gothic', sans-serif"
-        font-size="520"
-        font-weight="700"
-        text-anchor="middle"
-        fill="#f5f5f5">は</text>
+  <!-- subtitle card: hard-cornered pixel box with an offset drop shadow,
+       exactly the box style used throughout the app's own chrome -->
+  <rect x="220" y="378" width="660" height="360" fill="#1B1030"/>
+  <rect x="182" y="340" width="660" height="360" fill="#FFF7FB" stroke="#1B1030" stroke-width="26"/>
+
+  <!-- the star mark, lifted straight from kotoba's own title-bar badge -->
+  <polygon points="512.0,345.0 557.85,456.9 678.43,465.92 586.18,544.1 614.86,661.58 512.0,598.0 409.14,661.58 437.82,544.1 345.57,465.92 466.15,456.9"
+    fill="#FF6FB5" stroke="#1B1030" stroke-width="16" stroke-linejoin="round"/>
 </svg>

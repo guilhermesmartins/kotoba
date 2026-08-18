@@ -13,6 +13,5 @@ pub mod settings;
 pub mod speech;
 pub mod subtitle;
 pub mod transcript;
-pub mod translation_key;
 pub mod typewriter;
 pub mod usecase;

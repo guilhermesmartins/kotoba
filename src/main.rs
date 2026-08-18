@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,11 +17,10 @@ use kotoba::adapters::llm;
 use kotoba::adapters::monitor_xcap::XcapMonitorRegistry;
 use kotoba::adapters::overlay_window;
 use kotoba::adapters::overlay_window::BAND_HEIGHT_RATIO;
-use kotoba::adapters::phash_hasher::PHashHasher;
+use kotoba::adapters::luma_grid_hasher::LumaGridHasher;
 use kotoba::adapters::secret_keyring::KeyringSecretStore;
 use kotoba::adapters::settings_fs::FsSettingsStore;
 use kotoba::adapters::transcript_fs::FsTranscriptStore;
-use kotoba::adapters::translation_cache_lru::LruTranslationCache;
 use kotoba::adapters::subtitle::BandRenderer;
 use kotoba::cli::Cli;
 use kotoba::domain::dialogue::DialogueTranslation;
@@ -54,7 +52,6 @@ use kotoba::ports::secret_store::SecretStore;
 use kotoba::ports::settings_store::SettingsStore;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
 use kotoba::ports::transcript_store::TranscriptStore;
-use kotoba::ports::translation_cache::TranslationCache;
 
 const DEFAULT_FONT_MACOS: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
 
@@ -119,15 +116,52 @@ fn main() -> anyhow::Result<()> {
 
     let preview_selection = preview_monitor_selection(&cli);
 
-    overlay_window::launch_blocking_with_monitor(preview_selection, move |initial_overlay| {
+    // A Finder/Dock launch has no TTY on stdin, and gets the settings window
+    // opened up-front so double-clicking the app always shows UI. A CLI
+    // launch keeps today's overlay-only behavior.
+    #[cfg(feature = "settings-ui")]
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        overlay_window::open_settings_window();
+    }
+
+    let shared = overlay_window::OverlayShared::new();
+
+    // The worker is supervised: a startup failure (typically no API key yet)
+    // retries with freshly loaded settings and keyring instead of dying, and
+    // a settings.json edit — the settings window is a separate process —
+    // restarts it so changes apply without relaunching the app.
+    let worker_shared = shared.clone();
+    overlay_window::launch_blocking_with_monitor(preview_selection, shared, move |initial_overlay| {
         runtime.block_on(async move {
-            if let Err(e) = run_worker(cli, initial_overlay).await {
-                tracing::error!("worker failed: {e}");
+            let mut first_run = true;
+            loop {
+                let overlay = initial_overlay.duplicate();
+                let attempt =
+                    run_worker(cli.clone(), overlay, worker_shared.clone(), first_run).await;
+                first_run = false;
+                match attempt {
+                    Ok(WorkerExit::Shutdown) => break,
+                    Ok(WorkerExit::SettingsChanged) => {
+                        tracing::info!(
+                            target: "kotoba::worker",
+                            "settings changed on disk; restarting worker"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("worker failed: {e}; retrying in 3s");
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                }
             }
         });
     })?;
 
     Ok(())
+}
+
+enum WorkerExit {
+    Shutdown,
+    SettingsChanged,
 }
 
 /// Peek at `cli.monitor` before `run_worker` (and the persisted settings) take
@@ -328,10 +362,17 @@ fn run_set_api_key(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow::Result<()> {
+async fn run_worker(
+    cli: Cli,
+    initial_overlay: Box<dyn OverlayHidden>,
+    shared: overlay_window::OverlayShared,
+    first_run: bool,
+) -> anyhow::Result<WorkerExit> {
+    let watch_active = Arc::clone(&shared.watch_active);
     let store = Arc::new(FsSettingsStore::at_project_dirs()?);
     let mut settings = load_settings(&cli, store.as_ref()).await?;
     store.save(&settings).await.ok();
+    let mut settings_mtime = store.modified_at();
 
     let glossary = load_glossary(&settings).await?;
     let registry: Arc<dyn MonitorRegistry> = Arc::new(XcapMonitorRegistry::new());
@@ -346,13 +387,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     let capture: Arc<dyn ScreenCapture> = build_screen_capture(monitor.clone()).await?;
     let probe: Arc<dyn GameContextProbe> = Arc::new(ActiveWinProbe::new());
 
-    // A playthrough re-reads the same lines constantly; 256 is plenty to
-    // cover a scene without letting a long session grow unbounded.
-    let translation_cache: Arc<dyn TranslationCache> = Arc::new(LruTranslationCache::new(
-        NonZeroUsize::new(256).unwrap_or(NonZeroUsize::MIN),
-    ));
-    let translate_uc = TranslateDialogue::new(Arc::clone(&translator), Arc::clone(&renderer))
-        .with_cache(Arc::clone(&translation_cache));
+    let translate_uc = TranslateDialogue::new(Arc::clone(&translator), Arc::clone(&renderer));
     let cycle_speed_uc = CycleSpeed::new(Arc::clone(&store) as Arc<dyn SettingsStore>);
 
     // Every revealed line lands in the transcript for the post-session Anki
@@ -375,8 +410,12 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     )
     .await?;
 
-    // Watching starts ON: the primary flow needs no hotkey.
-    let watch_active = Arc::new(AtomicBool::new(settings.watch_on_start()));
+    // Watching starts ON: the primary flow needs no hotkey. Only the first
+    // worker run applies `watch_on_start` — a settings-triggered restart
+    // must not undo a pause the user made from the tray or hotkey.
+    if first_run {
+        watch_active.store(settings.watch_on_start(), Ordering::Relaxed);
+    }
     let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<WatchSignal>();
     {
         let active = Arc::clone(&watch_active);
@@ -385,9 +424,12 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
         let change_detector: Arc<dyn ChangeDetector> =
             build_change_detector(Arc::clone(&capture), &monitor)?;
         let interval_ms = settings.watch_interval_ms();
+        // Settle + report-once are load-bearing: without them an animated
+        // scene fires a report per poll and each one aborts the in-flight
+        // translation, so the subtitle never appears in-game.
         let watch_config = WatchConfig::default()
-            .with_hide_delay(settings.hide_delay_ms(), interval_ms)
-            .with_settle_delay(settings.settle_delay_ms(), interval_ms);
+            .with_settle_delay(settings.settle_delay_ms(), interval_ms)
+            .with_hide_delay(settings.hide_delay_ms(), interval_ms);
         let watch_uc = Watch::new(capture, ocr, change_detector, watch_config);
         tokio::spawn(async move {
             let mut state = WatchState::new();
@@ -396,6 +438,11 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                // A worker restart drops the receiver; without this check the
+                // orphaned task would keep capturing the screen forever.
+                if watch_tx.is_closed() {
+                    break;
+                }
                 if !active.load(Ordering::Relaxed) {
                     state.reset();
                     continue;
@@ -407,10 +454,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                             chars = text.chars().count(),
                             "watch detected new text"
                         );
-                        let detected = Detected {
-                            ocr_text: Some(text.clone()),
-                            screenshot,
-                        };
+                        let detected = Detected { screenshot };
                         if watch_tx.send(WatchSignal::NewText(detected)).is_err() {
                             break;
                         }
@@ -430,8 +474,30 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     }
 
     let mut session = OverlaySession::new(initial_overlay);
-    let band_w = monitor.width();
-    let band_h = ((monitor.height() as f32) * BAND_HEIGHT_RATIO).max(1.0) as u32;
+    // Render the band at the overlay window's real pixel size. The monitor
+    // registry reports logical points on macOS (1512 on a Retina display
+    // whose window surface is 3024 wide), which would draw the subtitle at
+    // half resolution and stretch it.
+    let (band_w, band_h) = {
+        let mut waited_ms = 0u64;
+        loop {
+            if let Some(size) = shared.band_size.get() {
+                break (size.width, size.height);
+            }
+            if waited_ms >= 2000 {
+                tracing::warn!(
+                    target: "kotoba::worker",
+                    "overlay window size unavailable; falling back to monitor-reported size"
+                );
+                break (
+                    monitor.width(),
+                    ((monitor.height() as f32) * BAND_HEIGHT_RATIO).max(1.0) as u32,
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            waited_ms += 50;
+        }
+    };
     let mut last_subtitle: Option<Subtitle> = None;
 
     tracing::info!(
@@ -447,6 +513,8 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
     );
 
     let mut pending: Option<Detected> = None;
+    let mut reload_check = tokio::time::interval(std::time::Duration::from_secs(2));
+    reload_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if let Some(detected) = pending.take() {
             let interrupt = run_translation_job(
@@ -515,6 +583,7 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                         match cycle_speed_uc.run().await {
                             Ok(new_speed) => {
                                 settings = settings.with_reveal_speed(new_speed);
+                                settings_mtime = store.modified_at();
                                 tracing::info!(target: "kotoba::worker", speed = ?new_speed, "reveal speed cycled");
                                 rerender_full(&renderer, &mut session, &last_subtitle, band_w, band_h, settings.show_original()).await;
                             }
@@ -527,26 +596,26 @@ async fn run_worker(cli: Cli, initial_overlay: Box<dyn OverlayHidden>) -> anyhow
                 let latest = drain_to_latest(&mut watch_rx, signal);
                 pending = handle_watch_signal(latest, &settings, &mut session, &mut last_subtitle).await;
             }
+            _ = reload_check.tick() => {
+                if store.modified_at() != settings_mtime {
+                    hide_subtitle(&mut session, &mut last_subtitle).await;
+                    return Ok(WorkerExit::SettingsChanged);
+                }
+            }
         }
     }
 
-    Ok(())
+    Ok(WorkerExit::Shutdown)
 }
 
-/// A frame worth translating, plus what the OCR gate read from it. The text
-/// is the cache key; the hotkey path has no OCR reading and so cannot hit the
-/// cache.
+/// A frame worth translating.
 struct Detected {
-    ocr_text: Option<String>,
     screenshot: Screenshot,
 }
 
 impl Detected {
     fn from_capture(screenshot: Screenshot) -> Self {
-        Self {
-            ocr_text: None,
-            screenshot,
-        }
+        Self { screenshot }
     }
 }
 
@@ -630,7 +699,6 @@ async fn run_translation_job(
         view,
         session,
         last_subtitle.clone(),
-        detected.ocr_text.as_deref(),
     );
     tokio::pin!(job);
 
@@ -965,7 +1033,7 @@ fn build_change_detector(
                     requested_index = monitor_index,
                     "DXGI duplication unavailable; falling back to hash-based change detector"
                 );
-                let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+                let hasher: Arc<dyn PerceptualHasher> = Arc::new(LumaGridHasher::new());
                 Ok(Arc::new(HashChangeDetector::new(
                     capture,
                     hasher,
@@ -977,7 +1045,7 @@ fn build_change_detector(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = monitor;
-        let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+        let hasher: Arc<dyn PerceptualHasher> = Arc::new(LumaGridHasher::new());
         Ok(Arc::new(HashChangeDetector::new(
             capture,
             hasher,
@@ -1064,7 +1132,7 @@ fn run_self_test_watch(cli: &Cli, fixture_path: &std::path::Path) -> anyhow::Res
     };
 
     let ocr = build_on_device_ocr(&source_lang)?;
-    let hasher: Arc<dyn PerceptualHasher> = Arc::new(PHashHasher::new());
+    let hasher: Arc<dyn PerceptualHasher> = Arc::new(LumaGridHasher::new());
     let change_detector: Arc<dyn ChangeDetector> = Arc::new(HashChangeDetector::new(
         Arc::clone(&capture),
         hasher,
@@ -1257,7 +1325,7 @@ async fn translate_and_print(
     game: Option<&GameContext>,
 ) -> anyhow::Result<()> {
     match translator
-        .translate(shot.png_bytes(), &settings.target_languages(), game)
+        .translate(shot.png_bytes(), &settings.target_languages(), game, None)
         .await
     {
         Ok(t) => {
@@ -1304,7 +1372,7 @@ async fn run_text_mode_interactive(
             }
         };
         match translator
-            .translate(shot.png_bytes(), &settings.target_languages(), None)
+            .translate(shot.png_bytes(), &settings.target_languages(), None, None)
             .await
         {
             Ok(t) => print_dialogue_lines(&t),

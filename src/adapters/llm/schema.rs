@@ -2,12 +2,17 @@ use serde_json::{Value, json};
 
 use crate::domain::game_context::GameContext;
 use crate::domain::glossary::Glossary;
+use crate::domain::subtitle::Subtitle;
 
 pub fn dialogue_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
+            "is_same_as_prior": {
+                "type": "boolean",
+                "description": "True if the frame's main dialogue is the SAME line as the prior line given in the instructions. Always false when no prior line was given."
+            },
             "has_dialogue": {
                 "type": "boolean",
                 "description": "True if a main dialogue line or subtitle is visible on screen."
@@ -44,7 +49,7 @@ pub fn dialogue_schema() -> Value {
                 }
             }
         },
-        "required": ["has_dialogue", "detected_source_lang", "original_text", "translations"]
+        "required": ["is_same_as_prior", "has_dialogue", "detected_source_lang", "original_text", "translations"]
     })
 }
 
@@ -72,7 +77,27 @@ professional subtitles, preserving the same line-break convention. \
 Report the language of the dialogue in `detected_source_lang` as a lowercase \
 BCP-47 code such as \"ja\". \
 If no dialogue or subtitle text is visible, set `has_dialogue` to false, \
-`translations` to an empty array, and every string field to an empty string."
+`translations` to an empty array, and every string field to an empty string. \
+If the instructions include a PRIOR LINE and the frame's main dialogue is \
+that same line — same text, possibly mid-animation or partially revealed — \
+set `is_same_as_prior` to true, `has_dialogue` to false, and leave every \
+other field empty; do not translate it again. If it is a different line, or \
+no prior line was given, set `is_same_as_prior` to false."
+    )
+}
+
+/// The line the band is currently showing, riding along with the frame so
+/// the model itself decides "same line, skip" — OCR-based comparisons kept
+/// suppressing genuinely new lines.
+pub fn prior_line_preamble(prior: &Subtitle) -> String {
+    let original = prior
+        .original()
+        .map(|o| format!(" Original text: {:?}.", o.as_str()))
+        .unwrap_or_default();
+    format!(
+        "PRIOR LINE: the subtitle overlay is currently showing this line — \
+translated: {:?}.{original}\n\n",
+        prior.dialogue().as_str()
     )
 }
 

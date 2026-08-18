@@ -190,12 +190,21 @@ Feature flags: `settings-ui` (egui window), `wayland` (portal capture +
 hotkeys on Linux), `paddle-fallback` (PaddleOCR ONNX for the detection gate
 where no native OCR exists).
 
-Packaging (macOS `.app`, Windows NSIS installer, Linux AppImage) via
-[cargo-packager](https://github.com/crabnebula-dev/cargo-packager):
+Packaging (macOS `.app`/`.dmg`, Windows NSIS installer, Linux AppImage) via
+[cargo-packager](https://github.com/crabnebula-dev/cargo-packager). It
+builds with `--features settings-ui` (see `before-packaging-command` in
+`Cargo.toml`) so the packaged app has the settings and Anki-export windows.
+On macOS, scope `-f` to the formats your toolchain can actually build —
+`nsis`/`appimage` need Windows/Linux-only tools that a Mac doesn't have:
 
 ```sh
-cargo packager --release
+cargo packager --release -f app -f dmg   # dist/kotoba.app + dist/kotoba_<version>_<arch>.dmg
 ```
+
+The result is unsigned — Gatekeeper will flag it on another Mac
+(right-click → Open bypasses that for local testing). Distributing it
+further needs an Apple Developer ID: `codesign` the `.app`, then
+`xcrun notarytool submit` the `.dmg`.
 
 ## Architecture
 

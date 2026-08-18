@@ -6,6 +6,9 @@ pub enum DialogueTranslation {
     NoDialogue {
         detected_source_lang: Option<LanguageCode>,
     },
+    /// The frame still shows the line the model was told is already on the
+    /// band — nothing to reveal, nothing to record.
+    SameAsLast,
     Dialogue {
         detected_source_lang: Option<LanguageCode>,
         subtitle: Subtitle,
@@ -18,6 +21,7 @@ impl DialogueTranslation {
             Self::NoDialogue {
                 detected_source_lang,
             } => detected_source_lang.as_ref(),
+            Self::SameAsLast => None,
             Self::Dialogue {
                 detected_source_lang,
                 subtitle: _,
@@ -29,7 +33,8 @@ impl DialogueTranslation {
         match self {
             Self::NoDialogue {
                 detected_source_lang: _,
-            } => None,
+            }
+            | Self::SameAsLast => None,
             Self::Dialogue {
                 detected_source_lang: _,
                 subtitle,

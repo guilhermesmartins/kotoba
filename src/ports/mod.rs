@@ -15,4 +15,3 @@ pub mod settings_store;
 pub mod speech_synthesizer;
 pub mod subtitle_renderer;
 pub mod transcript_store;
-pub mod translation_cache;

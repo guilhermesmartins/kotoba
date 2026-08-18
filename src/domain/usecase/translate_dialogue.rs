@@ -9,14 +9,12 @@ use crate::domain::language::LanguageCode;
 use crate::domain::screenshot::Screenshot;
 use crate::domain::subtitle::Subtitle;
 use crate::domain::typewriter::TypewriterSpeed;
-use crate::domain::translation_key::TranslationKey;
 use crate::domain::usecase::reveal_subtitle::RevealEngine;
 use crate::ports::dialogue_translator::{
     DialogueTranslator, PartialDialogue, PartialDialogueCallback, TranslateError,
 };
 use crate::ports::overlay_window::{OverlayError, OverlaySession};
 use crate::ports::subtitle_renderer::{RenderError, SubtitleRenderer};
-use crate::ports::translation_cache::TranslationCache;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TranslateDialogueError {
@@ -45,7 +43,6 @@ const MIN_TICK_MS: u64 = 10;
 pub struct TranslateDialogue {
     translator: Arc<dyn DialogueTranslator>,
     renderer: Arc<dyn SubtitleRenderer>,
-    cache: Option<Arc<dyn TranslationCache>>,
 }
 
 impl TranslateDialogue {
@@ -56,16 +53,7 @@ impl TranslateDialogue {
         Self {
             translator,
             renderer,
-            cache: None,
         }
-    }
-
-    /// Reuse previous translations of the same line. The screenshot is the
-    /// expensive half of a request, so a line the player has already seen —
-    /// a re-read, a revisited scene — should not cost another one.
-    pub fn with_cache(mut self, cache: Arc<dyn TranslationCache>) -> Self {
-        self.cache = Some(cache);
-        self
     }
 
     /// Translate the given frame and reveal the resulting subtitle on the
@@ -79,41 +67,32 @@ impl TranslateDialogue {
         game: Option<&GameContext>,
         view: RevealView,
         session: &mut OverlaySession,
-        // What the band is showing right now, so an identical re-translation
-        // can leave it alone instead of retyping it.
+        // What the band is showing right now. It rides along to the model as
+        // the prior line so the model itself can judge "same line, skip",
+        // and lets an identical re-translation leave the band alone.
         displayed: Option<Subtitle>,
-        // What the on-device OCR read from this frame, if anything. Used only
-        // as the cache key — the translator still sees the image.
-        ocr_text: Option<&str>,
     ) -> Result<Option<Subtitle>, TranslateDialogueError> {
         tracing::info!(
             target: "kotoba::translate",
             lang = %langs.iter().map(LanguageCode::as_str).collect::<Vec<_>>().join(","),
             game = game.is_some(),
+            prior = displayed.is_some(),
             "translating frame"
         );
-
-        let cache_key = ocr_text.map(|text| TranslationKey::new(text, langs));
-        if let (Some(key), Some(cache)) = (cache_key.as_ref(), self.cache.as_ref())
-            && let Some(hit) = cache.get(key)
-        {
-            tracing::info!(
-                target: "kotoba::translate",
-                chars = hit.dialogue().as_str().chars().count(),
-                "translation reused from cache; no API call"
-            );
-            self.reveal(&hit, view, session, langs, displayed).await?;
-            return Ok(Some(hit));
-        }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<PartialDialogue>();
         let on_partial: PartialDialogueCallback = Arc::new(move |p: &PartialDialogue| {
             let _ = tx.send(p.clone());
         });
 
-        let translate_fut =
-            self.translator
-                .translate_streaming(screenshot.png_bytes(), langs, game, on_partial);
+        let prior = displayed.clone();
+        let translate_fut = self.translator.translate_streaming(
+            screenshot.png_bytes(),
+            langs,
+            game,
+            prior.as_ref(),
+            on_partial,
+        );
         tokio::pin!(translate_fut);
 
         let mut engine = RevealEngine::new(
@@ -168,6 +147,13 @@ impl TranslateDialogue {
                 }
                 return Ok(None);
             }
+            DialogueTranslation::SameAsLast => {
+                tracing::info!(
+                    target: "kotoba::translate",
+                    "model says the line on the band is still on screen; overlay untouched"
+                );
+                return Ok(None);
+            }
             DialogueTranslation::Dialogue {
                 detected_source_lang,
                 subtitle,
@@ -182,10 +168,6 @@ impl TranslateDialogue {
             }
         };
 
-        if let (Some(key), Some(cache)) = (cache_key.as_ref(), self.cache.as_ref()) {
-            cache.put(key, subtitle.clone());
-        }
-
         engine.absorb_final(&subtitle);
         while !engine.is_complete() {
             let now = ticker.tick().await;
@@ -195,40 +177,6 @@ impl TranslateDialogue {
         }
 
         Ok(Some(subtitle))
-    }
-
-    /// Put an already-known subtitle on the band with the usual typewriter
-    /// reveal. No translator, no network.
-    async fn reveal(
-        &self,
-        subtitle: &Subtitle,
-        view: RevealView,
-        session: &mut OverlaySession,
-        langs: &[LanguageCode],
-        displayed: Option<Subtitle>,
-    ) -> Result<(), TranslateDialogueError> {
-        let mut engine = RevealEngine::new(
-            Arc::clone(&self.renderer),
-            view.viewport_w,
-            view.viewport_h,
-            view.speed,
-            view.show_original,
-            langs.first().cloned().unwrap_or_else(LanguageCode::english),
-            displayed,
-        );
-        let tick_period = Duration::from_millis(view.speed.ms_per_char().max(MIN_TICK_MS));
-        let mut ticker = tokio::time::interval(tick_period);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_tick = tokio::time::Instant::now();
-
-        engine.absorb_final(subtitle);
-        while !engine.is_complete() {
-            let now = ticker.tick().await;
-            let elapsed = now.duration_since(last_tick);
-            last_tick = now;
-            Self::render_tick(&mut engine, elapsed, session).await?;
-        }
-        Ok(())
     }
 
     async fn render_tick(

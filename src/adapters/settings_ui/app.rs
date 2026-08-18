@@ -6,9 +6,9 @@ use egui::viewport::ViewportCommand;
 use egui::{Color32, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::adapters::monitor_xcap::XcapMonitorRegistry;
-use crate::adapters::settings_ui::chrome;
+use crate::adapters::kotoba_ui::chrome;
+use crate::adapters::kotoba_ui::theme::{self, palette};
 use crate::adapters::settings_ui::draft::{DraftField, DraftGlossary, DraftSettings};
-use crate::adapters::settings_ui::theme::{self, palette};
 use crate::domain::glossary::Glossary;
 use crate::domain::monitor::{MonitorInfo, MonitorName, MonitorSelection};
 use crate::domain::provider::{ApiKey, ProviderKind, SecretRef};
@@ -129,8 +129,8 @@ where
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 1000.0])
-            .with_min_inner_size([760.0, 560.0])
+            .with_inner_size([1120.0, 880.0])
+            .with_min_inner_size([520.0, 420.0])
             .with_decorations(false)
             .with_title("kotoba - Settings"),
         ..Default::default()
@@ -435,6 +435,7 @@ fn load_mascot_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::adapters::kotoba_ui::adopt_regular_app_presence();
         let ctx = ui.ctx().clone();
         self.preview.tick(self.draft.reveal_speed);
 
@@ -470,27 +471,48 @@ impl SettingsApp {
         );
         chrome::ticker(ui, ticker_rect, &self.ticker_text(), ctx.input(|i| i.time));
 
+        // The save/cancel footer stays pinned to the bottom edge. The live
+        // preview band is a luxury: it only appears when the window is tall
+        // enough that the settings themselves keep a usable height.
         let footer_h = 48.0;
         let preview_gap = 16.0;
         let preview_h = 240.0;
         let content_top = ticker_rect.bottom();
-        let content_h = (rect.bottom() - content_top - footer_h - preview_gap - preview_h).max(220.0);
+        let footer_rect = Rect::from_min_size(
+            pos2(rect.left(), rect.bottom() - footer_h),
+            vec2(rect.width(), footer_h),
+        );
+        let room_with_preview =
+            footer_rect.top() - content_top - preview_gap - preview_h;
+        let show_preview = room_with_preview >= 340.0;
+        let body_bottom = if show_preview {
+            footer_rect.top() - preview_gap - preview_h
+        } else {
+            footer_rect.top()
+        };
 
-        let body_rect = Rect::from_min_size(pos2(rect.left(), content_top), vec2(rect.width(), content_h));
+        let body_rect =
+            Rect::from_min_max(pos2(rect.left(), content_top), pos2(rect.right(), body_bottom));
         self.body(ui, body_rect);
 
-        let footer_rect =
-            Rect::from_min_size(pos2(rect.left(), body_rect.bottom()), vec2(rect.width(), footer_h));
-        self.footer(ui, footer_rect);
+        if show_preview {
+            let preview_row_rect = Rect::from_min_size(
+                pos2(rect.left(), body_bottom + preview_gap),
+                vec2(rect.width(), preview_h),
+            );
+            self.preview_row(ui, preview_row_rect);
+        }
 
-        let preview_row_rect = Rect::from_min_size(
-            pos2(rect.left(), footer_rect.bottom() + preview_gap),
-            vec2(rect.width(), preview_h),
-        );
-        self.preview_row(ui, preview_row_rect);
+        self.footer(ui, footer_rect);
     }
 
     fn body(&mut self, ui: &mut Ui, rect: Rect) {
+        // Below the breakpoint the nav sidebar becomes a horizontal chip
+        // strip and the decorative buddy/sticker cards sit it out.
+        if rect.width() < 720.0 {
+            self.body_narrow(ui, rect);
+            return;
+        }
         let sidebar_w = 236.0;
         let sidebar_rect = Rect::from_min_size(rect.min, vec2(sidebar_w, rect.height()));
         let content_rect = Rect::from_min_max(pos2(sidebar_rect.right(), rect.top()), rect.max);
@@ -523,6 +545,76 @@ impl SettingsApp {
                     .show(ui, |ui| self.tab_content(ui));
             },
         );
+    }
+
+    fn body_narrow(&mut self, ui: &mut Ui, rect: Rect) {
+        let strip_h = 48.0;
+        let strip_rect = Rect::from_min_size(rect.min, vec2(rect.width(), strip_h));
+        ui.painter().rect_filled(strip_rect, 0, palette::PINK_BLUSH);
+        chrome::dot_field(ui, strip_rect, palette::dot_pink(70), 8.0);
+        ui.painter().line_segment(
+            [
+                pos2(strip_rect.left(), strip_rect.bottom() - 1.5),
+                pos2(strip_rect.right(), strip_rect.bottom() - 1.5),
+            ],
+            Stroke::new(3.0, palette::INK),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(strip_rect.shrink2(vec2(10.0, 8.0))),
+            |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("nav-strip-scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for tab in Tab::ALL {
+                                self.nav_chip(ui, tab);
+                            }
+                        });
+                    });
+            },
+        );
+
+        let content_rect = Rect::from_min_max(pos2(rect.left(), strip_rect.bottom()), rect.max);
+        ui.painter().rect_filled(content_rect, 0, palette::CREAM);
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(content_rect.shrink2(vec2(16.0, 12.0))),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("content-scroll")
+                    .show(ui, |ui| self.tab_content(ui));
+            },
+        );
+    }
+
+    /// The compact, content-sized cousin of [`Self::nav_button`] for the
+    /// narrow-window nav strip.
+    fn nav_chip(&mut self, ui: &mut Ui, tab: Tab) {
+        let active = self.tab == tab;
+        let fill = if active { palette::PINK } else { palette::CREAM };
+        let text_color = if active { palette::CREAM } else { palette::INK };
+        let (response, _) = theme::card(
+            ui,
+            fill,
+            2.0,
+            vec2(2.0, 2.0),
+            palette::shadow(255),
+            egui::Margin::symmetric(9, 4),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(tab.label())
+                        .font(theme::pixel(13.0))
+                        .color(text_color),
+                );
+            },
+        );
+        let id = ui.id().with("nav-chip").with(tab.label());
+        let interact = ui.interact(response.rect, id, egui::Sense::click());
+        if interact.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if interact.clicked() {
+            self.tab = tab;
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -702,7 +794,8 @@ impl SettingsApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.base_url)
                     .desired_width(360.0)
-                    .font(theme::pixel(15.0)),
+                    .font(theme::pixel(15.0))
+                    .text_color(palette::WHITE),
             );
             theme::ok_badge(ui, self.draft.field_error(DraftField::BaseUrl).is_none());
         });
@@ -711,7 +804,8 @@ impl SettingsApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.model)
                     .desired_width(360.0)
-                    .font(theme::pixel(15.0)),
+                    .font(theme::pixel(15.0))
+                    .text_color(palette::WHITE),
             );
             theme::ok_badge(ui, self.draft.field_error(DraftField::Model).is_none());
         });
@@ -732,23 +826,52 @@ impl SettingsApp {
                     KeyPresence::Missing => banner(ui, palette::PINK_PALE, "not set"),
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                // The buttons need ~260px; the field flexes into what's left
+                // so a narrow window doesn't push them past the edge.
+                let stacked = ui.available_width() < 560.0;
+                let field_w = if stacked {
+                    ui.available_width() - 24.0
+                } else {
+                    (ui.available_width() - 285.0).clamp(140.0, 300.0)
+                };
+                let key_field = |ui: &mut Ui, key_input: &mut String| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.key_input)
+                        egui::TextEdit::singleline(key_input)
                             .password(true)
-                            .hint_text("paste API key")
-                            .desired_width(300.0)
-                            .font(theme::pixel(15.0)),
+                            .hint_text(egui::RichText::new("paste API key").color(palette::WHITE.gamma_multiply(0.5)))
+                            .desired_width(field_w)
+                            .font(theme::pixel(15.0))
+                            .text_color(palette::WHITE),
                     );
+                };
+                let mut save = false;
+                let mut clear = false;
+                let buttons = |ui: &mut Ui, save: &mut bool, clear: &mut bool| {
                     if theme::button(ui, "\u{2665} store in keychain", palette::PINK, palette::PINK_HOT, palette::CREAM)
                         .clicked()
                     {
-                        self.save_key();
+                        *save = true;
                     }
                     if theme::button(ui, "clear", palette::LAVENDER, palette::LAVENDER_HOVER, palette::INK).clicked() {
-                        self.clear_key();
+                        *clear = true;
                     }
-                });
+                };
+                if stacked {
+                    key_field(ui, &mut self.key_input);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| buttons(ui, &mut save, &mut clear));
+                } else {
+                    ui.horizontal(|ui| {
+                        key_field(ui, &mut self.key_input);
+                        buttons(ui, &mut save, &mut clear);
+                    });
+                }
+                if save {
+                    self.save_key();
+                }
+                if clear {
+                    self.clear_key();
+                }
                 status_line(ui, &self.key_status);
             });
         });
@@ -788,7 +911,8 @@ impl SettingsApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.source_language)
                     .desired_width(90.0)
-                    .font(theme::pixel(15.0)),
+                    .font(theme::pixel(15.0))
+                    .text_color(palette::WHITE),
             );
             theme::ok_badge(ui, self.draft.field_error(DraftField::SourceLanguage).is_none());
         });
@@ -804,8 +928,9 @@ impl SettingsApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.target_language)
                     .desired_width(150.0)
-                    .hint_text("en,ru")
-                    .font(theme::pixel(15.0)),
+                    .hint_text(egui::RichText::new("en,ru").color(palette::WHITE.gamma_multiply(0.5)))
+                    .font(theme::pixel(15.0))
+                    .text_color(palette::WHITE),
             );
             theme::ok_badge(ui, self.draft.field_error(DraftField::TargetLanguage).is_none());
         });
@@ -854,7 +979,8 @@ impl SettingsApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft.watch_interval_ms)
                     .desired_width(110.0)
-                    .font(theme::pixel(15.0)),
+                    .font(theme::pixel(15.0))
+                    .text_color(palette::WHITE),
             );
             ui.label(egui::RichText::new("ms").font(theme::pixel(14.0)).color(palette::TEXT_LABEL));
             theme::ok_badge(ui, self.draft.field_error(DraftField::WatchIntervalMs).is_none());
@@ -1029,19 +1155,22 @@ impl SettingsApp {
                                 ui.add_sized(
                                     [190.0, 0.0],
                                     egui::TextEdit::singleline(&mut entry.source)
-                                        .hint_text("source")
-                                        .font(theme::pixel(14.0)),
+                                        .hint_text(egui::RichText::new("source").color(palette::WHITE.gamma_multiply(0.5)))
+                                        .font(theme::pixel(14.0))
+                                        .text_color(palette::WHITE),
                                 );
                                 ui.add_sized(
                                     [190.0, 0.0],
                                     egui::TextEdit::singleline(&mut entry.target)
-                                        .hint_text("target")
-                                        .font(theme::pixel(14.0)),
+                                        .hint_text(egui::RichText::new("target").color(palette::WHITE.gamma_multiply(0.5)))
+                                        .font(theme::pixel(14.0))
+                                        .text_color(palette::WHITE),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut entry.notes)
-                                        .hint_text("notes (optional)")
-                                        .font(theme::pixel(14.0)),
+                                        .hint_text(egui::RichText::new("notes (optional)").color(palette::WHITE.gamma_multiply(0.5)))
+                                        .font(theme::pixel(14.0))
+                                        .text_color(palette::WHITE),
                                 );
                                 if theme::button_sized(
                                     ui,
@@ -1144,6 +1273,12 @@ impl SettingsApp {
     }
 
     fn preview_row(&mut self, ui: &mut Ui, rect: Rect) {
+        // Narrow windows give the whole band to the overlay preview; the
+        // stats card returns when there's room for both.
+        if rect.width() < 640.0 {
+            self.preview_panel(ui, rect);
+            return;
+        }
         let gap = 18.0;
         let stats_w = 250.0;
         let preview_rect = Rect::from_min_size(rect.min, vec2(rect.width() - stats_w - gap, rect.height()));
@@ -1380,7 +1515,12 @@ fn field_row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
 
 fn hotkey_row(ui: &mut Ui, label: &str, value: &mut String) {
     field_row(ui, label, |ui| {
-        ui.add(egui::TextEdit::singleline(value).desired_width(220.0).font(theme::pixel(15.0)));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(220.0)
+                .font(theme::pixel(15.0))
+                .text_color(palette::WHITE),
+        );
         let ok = crate::domain::hotkey::HotkeyCombo::parse(value).is_ok();
         theme::ok_badge(ui, ok);
     });

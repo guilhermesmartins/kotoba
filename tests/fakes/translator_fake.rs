@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use kotoba::domain::dialogue::DialogueTranslation;
 use kotoba::domain::game_context::GameContext;
 use kotoba::domain::language::LanguageCode;
+use kotoba::domain::subtitle::Subtitle;
 use kotoba::ports::dialogue_translator::{
     DialogueTranslator, PartialDialogue, PartialDialogueCallback, TranslateError,
 };
@@ -24,6 +25,7 @@ struct State {
     last_targets: Vec<String>,
     last_game_process: Option<String>,
     last_game_title: Option<String>,
+    last_prior: Option<String>,
 }
 
 impl FakeDialogueTranslator {
@@ -91,9 +93,24 @@ impl FakeDialogueTranslator {
             .clone()
     }
 
-    fn record_call(&self, targets: &[LanguageCode], game: Option<&GameContext>) {
+    /// The prior line's dialogue text the use case sent with the last call.
+    pub fn last_prior(&self) -> Option<String> {
+        self.state
+            .lock()
+            .expect("fake translator mutex poisoned")
+            .last_prior
+            .clone()
+    }
+
+    fn record_call(
+        &self,
+        targets: &[LanguageCode],
+        game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
+    ) {
         let mut s = self.state.lock().expect("fake translator mutex poisoned");
         s.call_count += 1;
+        s.last_prior = prior.map(|p| p.dialogue().as_str().to_owned());
         s.last_target = targets.first().map(|t| t.as_str().to_owned());
         s.last_targets = targets.iter().map(|t| t.as_str().to_owned()).collect();
         s.last_game_process = game
@@ -119,8 +136,9 @@ impl DialogueTranslator for FakeDialogueTranslator {
         _png_bytes: &[u8],
         targets: &[LanguageCode],
         game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
     ) -> Result<DialogueTranslation, TranslateError> {
-        self.record_call(targets, game);
+        self.record_call(targets, game, prior);
         let (_, _, response) = self.scripted();
         response
     }
@@ -130,9 +148,10 @@ impl DialogueTranslator for FakeDialogueTranslator {
         _png_bytes: &[u8],
         targets: &[LanguageCode],
         game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
         on_partial: PartialDialogueCallback,
     ) -> Result<DialogueTranslation, TranslateError> {
-        self.record_call(targets, game);
+        self.record_call(targets, game, prior);
         let (partials, delay_ms, response) = self.scripted();
         for p in &partials {
             on_partial(p);

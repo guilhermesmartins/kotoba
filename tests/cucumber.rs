@@ -2,7 +2,6 @@
 
 mod fakes;
 
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +10,6 @@ use cucumber::{World, gherkin::Step, given, then, when};
 use kotoba::adapters::api_key::{KeySource, ResolveKeyError, resolve_api_key};
 use kotoba::adapters::llm::{OpenAiCompatible, build as build_translator, glossary_preamble};
 use kotoba::adapters::settings_ui::draft::{DraftField, DraftSettings};
-use kotoba::adapters::translation_cache_lru::LruTranslationCache;
 use kotoba::domain::dialogue::DialogueTranslation;
 use kotoba::domain::game_context::{GameContext, ProcessName, WindowTitle};
 use kotoba::domain::glossary::{Glossary, GlossaryEntry};
@@ -46,7 +44,6 @@ use kotoba::ports::screen_capture::{CaptureError, ScreenCapture};
 use kotoba::ports::secret_store::SecretStore;
 use kotoba::ports::settings_store::SettingsStore;
 use kotoba::ports::subtitle_renderer::SubtitleRenderer;
-use kotoba::ports::translation_cache::TranslationCache;
 
 use kotoba::ports::card_exporter::CardExporter;
 use kotoba::ports::dialogue_judge::DialogueJudge;
@@ -100,9 +97,6 @@ pub struct KotobaWorld {
     glossary: Option<Glossary>,
     draft: Option<DraftSettings>,
     auto_hide: bool,
-    translation_cache: Arc<LruTranslationCache>,
-    /// What the OCR gate read for the frame being translated — the cache key.
-    ocr_text: Option<String>,
     transcript_store: Arc<FakeTranscriptStore>,
     transcript_recorder: Option<RecordTranscript>,
     transcript_source: Option<LanguageCode>,
@@ -146,10 +140,6 @@ impl KotobaWorld {
             glossary: None,
             draft: None,
             auto_hide: true,
-            translation_cache: Arc::new(LruTranslationCache::new(
-                NonZeroUsize::new(64).expect("non-zero"),
-            )),
-            ocr_text: None,
             transcript_store: Arc::new(FakeTranscriptStore::new()),
             transcript_recorder: None,
             transcript_source: None,
@@ -296,17 +286,35 @@ fn a_watch_pipeline(world: &mut KotobaWorld, threshold: usize) {
     world.capture.returns_ok(vec![9, 9, 9, 9], 1920, 1080);
 }
 
-#[given(expr = "the OCR gate read {string} from the frame")]
-fn ocr_gate_read(world: &mut KotobaWorld, text: String) {
-    world.ocr_text = Some(text);
-}
-
 #[then(expr = "the translator was called exactly {int} time")]
 fn translator_call_count_is(world: &mut KotobaWorld, expected: usize) {
     assert_eq!(
         world.translator.call_count(),
         expected,
-        "an API call was spent that the cache should have covered"
+        "unexpected number of translator calls"
+    );
+}
+
+#[given("the translator reports the frame repeats the line on the band")]
+fn translator_reports_same_line(world: &mut KotobaWorld) {
+    world.translator.returns(DialogueTranslation::SameAsLast);
+}
+
+#[then(expr = "the translator saw prior line {string}")]
+fn translator_saw_prior_line(world: &mut KotobaWorld, expected: String) {
+    assert_eq!(
+        world.translator.last_prior(),
+        Some(expected),
+        "the line on the band did not ride along with the frame"
+    );
+}
+
+#[then("the translator saw no prior line")]
+fn translator_saw_no_prior_line(world: &mut KotobaWorld) {
+    assert_eq!(
+        world.translator.last_prior(),
+        None,
+        "a prior line was sent although the band shows nothing"
     );
 }
 
@@ -666,8 +674,7 @@ async fn frame_translated_and_revealed(world: &mut KotobaWorld) {
     let use_case = TranslateDialogue::new(
         Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
         Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
-    )
-    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
+    );
     let view = RevealView {
         viewport_w: TEST_VIEWPORT_W,
         viewport_h: TEST_VIEWPORT_H,
@@ -684,7 +691,6 @@ async fn frame_translated_and_revealed(world: &mut KotobaWorld) {
             view,
             &mut world.session,
             shown,
-            world.ocr_text.as_deref(),
         )
         .await;
     world.last_translate = Some(result);
@@ -708,8 +714,7 @@ async fn reveal_cancelled_mid_show(world: &mut KotobaWorld) {
     let use_case = TranslateDialogue::new(
         Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
         Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
-    )
-    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
+    );
     let view = RevealView {
         viewport_w: TEST_VIEWPORT_W,
         viewport_h: TEST_VIEWPORT_H,
@@ -726,7 +731,6 @@ async fn reveal_cancelled_mid_show(world: &mut KotobaWorld) {
         view,
         &mut world.session,
         shown,
-        world.ocr_text.as_deref(),
     ));
     let first = futures::poll!(job.as_mut());
     assert!(
@@ -866,8 +870,7 @@ async fn frame_translated_with_game_context(world: &mut KotobaWorld) {
     let use_case = TranslateDialogue::new(
         Arc::clone(&world.translator) as Arc<dyn DialogueTranslator>,
         Arc::clone(&world.renderer) as Arc<dyn SubtitleRenderer>,
-    )
-    .with_cache(Arc::clone(&world.translation_cache) as Arc<dyn TranslationCache>);
+    );
     let view = RevealView {
         viewport_w: TEST_VIEWPORT_W,
         viewport_h: TEST_VIEWPORT_H,
@@ -885,7 +888,6 @@ async fn frame_translated_with_game_context(world: &mut KotobaWorld) {
             view,
             &mut world.session,
             shown,
-            world.ocr_text.as_deref(),
         )
         .await;
     world.last_translate = Some(result);

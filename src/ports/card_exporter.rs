@@ -41,4 +41,16 @@ pub trait CardExporter: Send + Sync {
     async fn list_decks(&self) -> Result<Vec<DeckName>, ExportError> {
         Ok(Vec::new())
     }
+
+    /// How many of `cards` already exist in `deck`, checked without adding
+    /// anything — a pre-flight count for the review UI. Destinations with no
+    /// live collection to check against (a file yet to be written) report
+    /// zero rather than guessing.
+    async fn count_duplicates(
+        &self,
+        _deck: &DeckName,
+        _cards: &[AnkiCard],
+    ) -> Result<usize, ExportError> {
+        Ok(0)
+    }
 }

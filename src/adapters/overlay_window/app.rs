@@ -1,14 +1,19 @@
 use std::sync::Arc;
+#[cfg(feature = "settings-ui")]
+use std::sync::atomic::Ordering;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::adapters::overlay_window::command::OverlayCommand;
 use crate::adapters::overlay_window::gpu::Gpu;
+use crate::adapters::overlay_window::{BandSize, OverlayShared};
+#[cfg(feature = "settings-ui")]
+use crate::adapters::overlay_window::tray::{self, TrayAction};
 use crate::domain::monitor::MonitorSelection;
 use crate::ports::overlay_window::OverlayError;
 
@@ -17,6 +22,8 @@ pub const BAND_HEIGHT_RATIO: f32 = 0.35;
 #[derive(Debug)]
 pub enum AppEvent {
     Command(OverlayCommand),
+    #[cfg(feature = "settings-ui")]
+    Tray(TrayAction),
 }
 
 pub struct App {
@@ -26,16 +33,22 @@ pub struct App {
     visible: bool,
     pending_init_command: Option<OverlayCommand>,
     monitor_selection: MonitorSelection,
+    shared: OverlayShared,
+    #[cfg(feature = "settings-ui")]
+    tray: Option<tray::Tray>,
+    #[cfg(feature = "settings-ui")]
+    tray_watching: bool,
 }
 
 impl App {
-    pub fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
-        Self::with_monitor(proxy, MonitorSelection::Primary)
+    pub fn new(proxy: EventLoopProxy<AppEvent>, shared: OverlayShared) -> Self {
+        Self::with_monitor(proxy, MonitorSelection::Primary, shared)
     }
 
     pub fn with_monitor(
         proxy: EventLoopProxy<AppEvent>,
         monitor_selection: MonitorSelection,
+        shared: OverlayShared,
     ) -> Self {
         Self {
             proxy,
@@ -44,6 +57,11 @@ impl App {
             visible: false,
             pending_init_command: None,
             monitor_selection,
+            shared,
+            #[cfg(feature = "settings-ui")]
+            tray: None,
+            #[cfg(feature = "settings-ui")]
+            tray_watching: true,
         }
     }
 
@@ -84,6 +102,41 @@ impl App {
                 self.visible = false;
                 let _ = reply.send(Ok(()));
             }
+        }
+    }
+
+    /// Flips the shared watch flag — the same one the toggle-watch hotkey
+    /// flips in the worker. Pausing also clears any subtitle still on
+    /// screen, since with watching off no vanish signal would ever hide it.
+    #[cfg(feature = "settings-ui")]
+    fn toggle_watching(&mut self) {
+        let was_watching = self.shared.watch_active.fetch_xor(true, Ordering::Relaxed);
+        if was_watching {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.clear_to_transparent();
+            }
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+            self.visible = false;
+            tracing::info!(target: "kotoba::overlay", "translation paused from tray");
+        } else {
+            tracing::info!(target: "kotoba::overlay", "translation resumed from tray");
+        }
+        self.sync_tray_watch_label();
+    }
+
+    /// The hotkey flips the watch flag without going through the tray, so
+    /// the menu label is re-checked on every event-loop wake.
+    #[cfg(feature = "settings-ui")]
+    fn sync_tray_watch_label(&mut self) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let watching = self.shared.watch_active.load(Ordering::Relaxed);
+        if watching != self.tray_watching {
+            tray.watch_item.set_text(tray::watch_label(watching));
+            self.tray_watching = watching;
         }
     }
 
@@ -174,6 +227,12 @@ impl ApplicationHandler<AppEvent> for App {
 
         let _ = window.set_cursor_hittest(false);
 
+        let actual = window.inner_size();
+        let _ = self.shared.band_size.set(BandSize {
+            width: actual.width.max(1),
+            height: actual.height.max(1),
+        });
+
         #[cfg(target_os = "macos")]
         {
             crate::adapters::overlay_window::platform_macos::configure_for_overlay(window.as_ref());
@@ -214,6 +273,32 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Command(cmd) => self.handle_command(cmd),
+            #[cfg(feature = "settings-ui")]
+            AppEvent::Tray(action) => match action {
+                TrayAction::ToggleWatch => self.toggle_watching(),
+                TrayAction::OpenSettings => tray::open_settings_window(),
+                TrayAction::OpenAnkiExport => tray::open_anki_export_window(),
+                TrayAction::Quit => tray::quit(),
+            },
+        }
+    }
+
+    /// The tray icon is built here rather than in `resumed` — macOS needs
+    /// the run loop actually started first, which `StartCause::Init` marks;
+    /// building it in `resumed` intermittently fails to attach to the menu
+    /// bar. Matches tray-icon's own documented winit integration.
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+        #[cfg(feature = "settings-ui")]
+        {
+            if matches!(_cause, StartCause::Init) && self.tray.is_none() {
+                let watching = self.shared.watch_active.load(Ordering::Relaxed);
+                self.tray_watching = watching;
+                self.tray = tray::build(watching);
+                if self.tray.is_none() {
+                    tracing::warn!(target: "kotoba::overlay", "tray icon failed to initialize");
+                }
+            }
+            self.sync_tray_watch_label();
         }
     }
 }

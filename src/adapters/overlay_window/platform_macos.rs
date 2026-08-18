@@ -21,6 +21,19 @@ pub fn set_accessory_activation_policy() {
     app.activate();
 }
 
+/// The packaged bundle is `LSUIElement` so the overlay stays out of the
+/// Dock, but the settings/export windows should behave like normal apps —
+/// Dock icon, ⌘Tab. Called on their first frame, once AppKit has finished
+/// launching and the Info.plist policy has been applied.
+pub fn set_regular_activation_policy() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.activate();
+}
+
 pub fn configure_for_overlay(window: &Window) {
     if let Some(ns_window) = ns_window(window) {
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces

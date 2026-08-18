@@ -173,6 +173,47 @@ impl CardExporter for AnkiConnectExporter {
             .unwrap_or_default();
         Ok(decks)
     }
+
+    /// `canAddNotes` checks each note against the collection without adding
+    /// it — the note type must already exist for the check to mean anything,
+    /// so this ensures it first (idempotent; only creates it if missing).
+    async fn count_duplicates(
+        &self,
+        deck: &DeckName,
+        cards: &[AnkiCard],
+    ) -> Result<usize, ExportError> {
+        if cards.is_empty() {
+            return Ok(0);
+        }
+        self.invoke("version", serde_json::json!({})).await?;
+        self.ensure_model().await?;
+        let notes: Vec<serde_json::Value> = cards
+            .iter()
+            .map(|card| {
+                serde_json::json!({
+                    "deckName": deck.as_str(),
+                    "modelName": MODEL_NAME,
+                    "fields": {
+                        "Front": field_html(card.front().as_str()),
+                        "Back": field_html(card.back().as_str()),
+                    },
+                    "tags": ["kotoba"],
+                    "options": {
+                        "allowDuplicate": false,
+                        "duplicateScope": "deck",
+                    },
+                })
+            })
+            .collect();
+        let result = self
+            .invoke("canAddNotes", serde_json::json!({"notes": notes}))
+            .await?;
+        let can_add = result
+            .as_array()
+            .map(|flags| flags.iter().filter(|f| f.as_bool() == Some(true)).count())
+            .unwrap_or(cards.len());
+        Ok(cards.len().saturating_sub(can_add))
+    }
 }
 
 #[cfg(test)]

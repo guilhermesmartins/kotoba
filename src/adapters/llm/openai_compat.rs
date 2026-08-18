@@ -16,6 +16,7 @@ use crate::domain::glossary::Glossary;
 use crate::domain::language::LanguageCode;
 use crate::domain::provider::{ApiKey, BaseUrl};
 use crate::domain::settings::ModelName;
+use crate::domain::subtitle::Subtitle;
 use crate::ports::dialogue_translator::{
     DialogueTranslator, PartialDialogueCallback, TranslateError,
 };
@@ -83,11 +84,17 @@ impl OpenAiCompatible {
         &self.model
     }
 
-    fn system_prompt(&self, targets: &[LanguageCode], game: Option<&GameContext>) -> String {
+    fn system_prompt(
+        &self,
+        targets: &[LanguageCode],
+        game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
+    ) -> String {
         let codes: Vec<&str> = targets.iter().map(LanguageCode::as_str).collect();
         let primary = codes.first().copied().unwrap_or("en");
         let base = schema::system_prompt(&codes);
         let game_part = game.map(schema::game_preamble).unwrap_or_default();
+        let prior_part = prior.map(schema::prior_line_preamble).unwrap_or_default();
         let glossary_part = match self.glossary.as_ref() {
             Some(g) => {
                 let guard = g.read();
@@ -95,7 +102,7 @@ impl OpenAiCompatible {
             }
             None => String::new(),
         };
-        format!("{game_part}{glossary_part}{base}")
+        format!("{game_part}{prior_part}{glossary_part}{base}")
     }
 
     fn build_body(
@@ -103,6 +110,7 @@ impl OpenAiCompatible {
         image: &UploadImage,
         targets: &[LanguageCode],
         game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
         stream: bool,
     ) -> serde_json::Value {
         let data_url = image.data_url();
@@ -112,7 +120,7 @@ impl OpenAiCompatible {
             "messages": [
                 {
                     "role": "system",
-                    "content": self.system_prompt(targets, game)
+                    "content": self.system_prompt(targets, game, prior)
                 },
                 {
                     "role": "user",
@@ -154,6 +162,7 @@ impl DialogueTranslator for OpenAiCompatible {
         png_bytes: &[u8],
         targets: &[LanguageCode],
         game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
     ) -> Result<DialogueTranslation, TranslateError> {
         let image = UploadImage::from_png(png_bytes);
         tracing::info!(
@@ -163,9 +172,10 @@ impl DialogueTranslator for OpenAiCompatible {
             lang = %codes_for_log(targets),
             captured_bytes = png_bytes.len(),
             bytes = image.bytes.len(),
+            prior = prior.is_some(),
             "POST chat.completions (non-streaming)"
         );
-        let body = self.build_body(&image, targets, game, false);
+        let body = self.build_body(&image, targets, game, prior, false);
         let resp = self
             .request(&body)
             .send()
@@ -203,6 +213,7 @@ impl DialogueTranslator for OpenAiCompatible {
         png_bytes: &[u8],
         targets: &[LanguageCode],
         game: Option<&GameContext>,
+        prior: Option<&Subtitle>,
         on_partial: PartialDialogueCallback,
     ) -> Result<DialogueTranslation, TranslateError> {
         let image = UploadImage::from_png(png_bytes);
@@ -213,9 +224,10 @@ impl DialogueTranslator for OpenAiCompatible {
             lang = %codes_for_log(targets),
             captured_bytes = png_bytes.len(),
             bytes = image.bytes.len(),
+            prior = prior.is_some(),
             "POST chat.completions (streaming)"
         );
-        let body = self.build_body(&image, targets, game, true);
+        let body = self.build_body(&image, targets, game, prior, true);
         let resp = self
             .request(&body)
             .header("accept", "text/event-stream")
@@ -352,7 +364,7 @@ mod tests {
 
     #[test]
     fn prompt_has_no_glossary_or_game_when_unset() {
-        let prompt = fixture().system_prompt(&[LanguageCode::english()], None);
+        let prompt = fixture().system_prompt(&[LanguageCode::english()], None, None);
         assert!(!prompt.contains("personal glossary"));
         assert!(!prompt.contains("You are translating the game"));
     }
@@ -363,7 +375,7 @@ mod tests {
             LanguageCode::new("ru").unwrap(),
             LanguageCode::new("en").unwrap(),
         ];
-        let prompt = fixture().system_prompt(&targets, None);
+        let prompt = fixture().system_prompt(&targets, None, None);
         assert!(prompt.contains("ru, en"), "prompt was: {prompt}");
         // The speaker is named per language now, not once for the primary.
         assert!(prompt.contains("EVERY translations entry's `speaker`"));
@@ -376,7 +388,7 @@ mod tests {
             Some(WindowTitle::new("Trails into Reverie").unwrap()),
         )
         .unwrap();
-        let prompt = fixture().system_prompt(&[LanguageCode::english()], Some(&game));
+        let prompt = fixture().system_prompt(&[LanguageCode::english()], Some(&game), None);
         assert!(prompt.contains("Trails into Reverie"));
         assert!(prompt.contains("ed85.exe"));
     }
@@ -387,7 +399,7 @@ mod tests {
             GlossaryEntry::new("ナルト", "Naruto", Some("main char")).unwrap(),
         ]);
         let adapter = fixture().with_glossary(Arc::new(RwLock::new(g)));
-        let prompt = adapter.system_prompt(&[LanguageCode::english()], None);
+        let prompt = adapter.system_prompt(&[LanguageCode::english()], None, None);
         assert!(prompt.contains("Naruto"));
         assert!(prompt.contains("personal glossary"));
     }
@@ -396,11 +408,11 @@ mod tests {
     fn glossary_reload_via_rwlock_is_visible_to_next_prompt() {
         let g = Arc::new(RwLock::new(Glossary::default()));
         let adapter = fixture().with_glossary(Arc::clone(&g));
-        let p1 = adapter.system_prompt(&[LanguageCode::english()], None);
+        let p1 = adapter.system_prompt(&[LanguageCode::english()], None, None);
         assert!(!p1.contains("personal glossary"));
         g.write()
             .push(GlossaryEntry::new("ナルト", "Naruto", None).unwrap());
-        let p2 = adapter.system_prompt(&[LanguageCode::english()], None);
+        let p2 = adapter.system_prompt(&[LanguageCode::english()], None, None);
         assert!(p2.contains("Naruto"));
     }
 }

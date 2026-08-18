@@ -31,6 +31,14 @@ impl FsSettingsStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Last write time of the settings file, used to notice edits made by
+    /// the settings window (a separate process) so they can apply live.
+    pub fn modified_at(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok()
+    }
 }
 
 #[async_trait]

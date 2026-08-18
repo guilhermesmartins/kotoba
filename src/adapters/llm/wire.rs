@@ -18,6 +18,8 @@ pub struct WireTranslation {
 
 #[derive(Debug, Deserialize)]
 pub struct WireDialogue {
+    #[serde(default)]
+    is_same_as_prior: bool,
     has_dialogue: bool,
     #[serde(default)]
     detected_source_lang: String,
@@ -32,6 +34,9 @@ impl WireDialogue {
     /// the languages in that order but is not trusted to: the band stacks
     /// lines in the order the user configured, whatever order they arrive in.
     pub fn into_domain(self, requested: &[LanguageCode]) -> DialogueTranslation {
+        if self.is_same_as_prior {
+            return DialogueTranslation::SameAsLast;
+        }
         let detected = LanguageCode::new(&self.detected_source_lang).ok();
         if !self.has_dialogue {
             return DialogueTranslation::NoDialogue {
